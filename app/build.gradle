@@ -1,0 +1,100 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+apply plugin: 'org.jetbrains.kotlin.plugin.serialization'
+
+android {
+    namespace 'dev.lethewind.omniread'
+    compileSdk 37
+    buildToolsVersion '37.0.0'
+
+    defaultConfig {
+        applicationId 'dev.lethewind.omniread'
+        minSdk 35
+        targetSdk 35
+        versionCode 5
+        versionName '1.2.2'
+    }
+    flavorDimensions += 'mode'
+    productFlavors {
+        spatial {
+            dimension 'mode'
+            ndk { abiFilters 'arm64-v8a' }
+        }
+        compat3d {
+            dimension 'mode'
+            minSdk 32
+            applicationIdSuffix '.compat3d'
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            maxHeapSize = '2g'
+            def snapshots = layout.buildDirectory.dir("visual-checks/${name}")
+            outputs.dir(snapshots)
+            systemProperty 'omniread.visualDir', snapshots.get().asFile.absolutePath
+            if (gradle.startParameter.offline) {
+                // Resolve both API 32 and 35 platform jars exclusively from the local Maven cache.
+                def localCache = new File(System.getProperty('user.home'), '.m2/repository')
+                systemProperty 'robolectric.dependency.repo.url', localCache.toURI().toString()
+            }
+        }
+    }
+    packaging {
+        resources {
+            // AGP excludes these names by default. Keep every contributor's text.
+            excludes.removeAll(['/META-INF/LICENSE', '/META-INF/LICENSE.txt',
+                                '/META-INF/NOTICE', '/META-INF/NOTICE.txt',
+                                '/LICENSE', '/LICENSE.txt', '/NOTICE', '/NOTICE.txt'])
+            merges += ['/META-INF/LICENSE*', '/META-INF/NOTICE*', '/META-INF/AL2.0',
+                       '/META-INF/LGPL2.1', '/LICENSE*', '/NOTICE*']
+        }
+    }
+}
+
+dependencies {
+    spatialImplementation platform('com.pico.spatial:bom:6.3.4')
+    spatialImplementation 'com.pico.spatial.foundation:foundation'
+    spatialImplementation 'com.pico.spatial.core:core'
+    spatialImplementation 'com.pico.spatial.ui:platform'
+    spatialImplementation 'com.pico.spatial.ui:foundation'
+    spatialImplementation 'com.pico.spatial.ui:design'
+    spatialImplementation 'androidx.activity:activity-compose:1.10.1'
+    compat3dImplementation 'androidx.compose.runtime:runtime-android:1.10.4'
+
+    implementation 'androidx.activity:activity:1.10.1'
+    implementation 'androidx.savedstate:savedstate:1.3.2'
+    implementation 'androidx.collection:collection:1.5.0'
+    implementation 'androidx.core:core-ktx:1.15.0'
+    implementation 'androidx.documentfile:documentfile:1.0.0'
+    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.10.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    testImplementation 'org.robolectric:robolectric:4.17'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0'
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+}
+
+tasks.register('lintDebug') {
+    group = 'verification'
+    dependsOn 'lintSpatialDebug', 'lintCompat3dDebug'
+}
+
+configurations.configureEach {
+    if (name.toLowerCase(Locale.ROOT).contains('spatial')) {
+        exclude group: 'androidx.compose.ui', module: 'ui'
+        exclude group: 'androidx.compose.ui', module: 'ui-graphics'
+        exclude group: 'androidx.compose.ui', module: 'ui-text'
+        exclude group: 'androidx.compose.foundation', module: 'foundation'
+    }
+}
