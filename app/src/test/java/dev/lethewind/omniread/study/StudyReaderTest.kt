@@ -1,12 +1,12 @@
 package dev.lethewind.omniread.study
 
+import android.content.ClipboardManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.pdf.LoadParams
@@ -16,6 +16,7 @@ import android.graphics.pdf.models.selection.PageSelection
 import android.graphics.pdf.models.selection.SelectionBoundary
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.widget.EditText
@@ -38,6 +39,7 @@ import dev.lethewind.omniread.ReaderSession
 import dev.lethewind.omniread.Region
 import dev.lethewind.omniread.VisionBridge
 import dev.lethewind.omniread.comic.ComicView
+import dev.lethewind.omniread.withBookmark
 import java.io.File
 import java.util.Base64
 import java.util.concurrent.TimeUnit
@@ -76,8 +78,21 @@ class PageProcessor {
     @Implementation fun getPageWidth(index: Int) = 400
     @Implementation fun getPageHeight(index: Int) = 400
 
+    // The last page behaves like current platforms: one run for the whole page, and boxes
+    // only for a selection. Two pieces share a row there, so words and boxes do not pair up.
+    private val pieces = listOf(
+        "页眉" to RectF(5f, 5f, 40f, 40f),
+        "正文片段 2" to RectF(120f, 110f, 210f, 140f),
+        "本栏结论" to RectF(120f, 150f, 210f, 160f),
+        "跨栏信息" to RectF(310f, 150f, 390f, 160f),
+        "手抖边缘" to RectF(99f, 170f, 299f, 180f),
+        "横跨选区边缘" to RectF(60f, 190f, 130f, 200f),
+    )
+    private val lastPage = "页眉\n正文片段 2\n本栏结论 跨栏信息\n手抖边缘\n横跨选区边缘"
+
     @Implementation fun getPageTextContents(index: Int): List<PdfPageTextContent> {
-        if (index == 2) return listOf(PdfPageTextContent("页眉\n正文片段 $index"))
+        if (scanned) return emptyList()
+        if (index == 2) return listOf(PdfPageTextContent(lastPage))
         return listOf(
             PdfPageTextContent("页眉", listOf(RectF(5f, 5f, 40f, 40f))),
             PdfPageTextContent("正文片段 $index", listOf(RectF(120f, 110f, 210f, 140f))),
@@ -87,13 +102,17 @@ class PageProcessor {
     @Implementation fun selectPageText(
         index: Int, start: SelectionBoundary, end: SelectionBoundary,
     ): PageSelection {
-        check(start.point == Point(100, 100) && end.point == Point(300, 300))
-        return PageSelection(index, start, end, listOf(
-            PdfPageTextContent("正文片段 $index", listOf(RectF(120f, 110f, 210f, 140f))),
-            PdfPageTextContent("没有定位的页外信息"),
-            PdfPageTextContent("跨栏信息", listOf(RectF(120f, 150f, 210f, 160f), RectF(310f, 150f, 390f, 160f))),
-            PdfPageTextContent("横跨选区边缘", listOf(RectF(60f, 112f, 130f, 140f))),
-        ))
+        check(index == 2)
+        val from = start.point
+        val to = end.point
+        val content = if (from == null || to == null) {
+            check(start.index == 0 && end.index == lastPage.length)
+            PdfPageTextContent(lastPage, pieces.map { it.second })
+        } else {
+            val (text, box) = pieces.single { (_, box) -> from.y == to.y && box.contains((from.x + to.x) / 2f, from.y.toFloat()) }
+            PdfPageTextContent(text, listOf(box))
+        }
+        return PageSelection(index, start, end, listOf(content))
     }
 
     @Implementation fun renderPage(
@@ -110,6 +129,7 @@ class PageProcessor {
     companion object {
         @Volatile var closed = 0
         @Volatile var sawTile = false
+        @Volatile var scanned = false
     }
 }
 
@@ -124,8 +144,10 @@ class StudyReaderTest {
     @Before fun create() {
         PageProcessor.closed = 0
         PageProcessor.sawTile = false
+        PageProcessor.scanned = false
         session = TestSession(folder.root, folder.newFile("study.pdf"))
         reader = StudyReader(RuntimeEnvironment.getApplication(), session)
+        session.bookmarked = { reader.bookmarksChanged() }
         reader.goTo(80)
         await { session.progress.total == 3 && PageProcessor.sawTile }
         assertEquals(2, session.progress.page)
@@ -203,7 +225,7 @@ class StudyReaderTest {
         await { text("存为笔记") != null }
         assertTrue(session.prompt.contains("第 3 页") && session.prompt.contains("正文片段 2"))
         assertFalse(session.prompt.contains("页眉"))
-        assertFalse(session.prompt.contains("页外"))
+        assertTrue(session.prompt.contains("本栏结论") && session.prompt.contains("手抖边缘"))
         assertFalse(session.prompt.contains("跨栏"))
         assertFalse(session.prompt.contains("选区边缘"))
         assertEquals(Color.BLUE, session.firstPixel)
@@ -319,6 +341,211 @@ class StudyReaderTest {
         assertTrue(session.progress.pins.isEmpty())
     }
 
+    @Test fun searchListsPagesAndKeepsItsPlaceAfterAJump() {
+        tap("检索")
+        tap("查找")
+        assertEquals("请输入要查找的关键词", session.lastMessage)
+        reader.descendants.filterIsInstance<EditText>().single().setText("正文片段")
+        tap("查找")
+        await { text("3 页 · 共 3 处") != null }
+        val list = reader.descendants.filterIsInstance<ListView>().single()
+        await { list.childCount == 3 }
+        assertTrue(list.getChildAt(1).let { it as android.view.ViewGroup }.descendants
+            .any { (it as? TextView)?.text?.toString() == "页眉 正文片段 1" })
+        list.performItemClick(list.getChildAt(1), 1, 1)
+        assertEquals(1, session.progress.page)
+        assertTrue("room for list and page", text("3 页 · 共 3 处") != null)
+        tap("书签")
+        tap("检索")
+        assertTrue("results survive a change of tab", text("3 页 · 共 3 处") != null)
+        reader.descendants.filterIsInstance<EditText>().single().setText("不存在")
+        tap("查找")
+        await { text("没有找到「不存在」") != null }
+    }
+
+    @Test fun swipesTurnAZoomedPageOnlyFromItsEdge() {
+        val page = reader.descendants.filterIsInstance<StudyPageView>().single()
+        reader.goTo(0)
+        // A page needs its size before it can zoom.
+        await { page.zoom(4f); page.percentage == 400 }
+        page.resetZoom()
+        var clock = android.os.SystemClock.uptimeMillis()
+        fun swipe(distance: Float) {
+            val start = clock
+            fun send(action: Int, step: Int) {
+                val event = MotionEvent.obtain(start, start + step * 10L, action, page.width / 2f + distance * step / 8, 300f, 0)
+                page.dispatchTouchEvent(event)
+                event.recycle()
+            }
+            send(MotionEvent.ACTION_DOWN, 0)
+            for (step in 1..8) send(MotionEvent.ACTION_MOVE, step)
+            send(MotionEvent.ACTION_UP, 8)
+            clock += 1000
+        }
+        swipe(-300f)
+        assertEquals(1, session.progress.page)
+        await { page.zoom(4f); page.percentage == 400 }
+        swipe(-300f)
+        assertEquals("a swipe inside the sheet pans", 1, session.progress.page)
+        repeat(8) { if (session.progress.page == 1) swipe(-500f) }
+        assertEquals(2, session.progress.page)
+    }
+
+    @Test fun bookmarksToggleListJumpAndRemove() {
+        tap("书签")
+        tap("收藏第 3 页")
+        assertEquals(setOf(2), session.progress.bookmarks)
+        reader.goTo(0)
+        tap("书签")
+        tap("收藏第 1 页")
+        assertEquals(setOf(0, 2), session.progress.bookmarks)
+        layout()
+        val list = reader.descendants.filterIsInstance<ListView>().single()
+        assertEquals(2, list.count)
+        list.performItemClick(list.getChildAt(1), 1, 1)
+        assertEquals(2, session.progress.page)
+        tap("展开侧栏")
+        assertTrue(text("取消收藏第 3 页") != null)
+        tap("移除书签")
+        assertEquals(setOf(2), session.progress.bookmarks)
+        tap("取消收藏第 3 页")
+        assertTrue(session.progress.bookmarks.isEmpty())
+    }
+
+    @Test fun collapsingReturnsTheWidthAndExpandingRestoresTheDraft() {
+        val page = reader.descendants.filterIsInstance<StudyPageView>().single()
+        layout()
+        val full = page.width
+        tap("笔记")
+        assertTrue(page.width < full)
+        reader.descendants.filterIsInstance<EditText>().single().setText("还没写完")
+        tap("收起侧栏")
+        assertEquals(full, page.width)
+        assertTrue(reader.descendants.none { it is EditText })
+        assertTrue(reader.handleKey(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_UP)))
+        assertEquals(1, session.progress.page)
+        tap("展开侧栏")
+        assertEquals("还没写完", reader.descendants.filterIsInstance<EditText>().single().text.toString())
+        assertTrue(text("展开侧栏") == null)
+        tap("关闭")
+        assertEquals(full, page.width)
+        assertTrue(text("展开侧栏") == null)
+    }
+
+    private val noteEditor get() = reader.descendants.filterIsInstance<EditText>().single()
+
+    @Test fun noteDraftSurvivesBothReopenButtonsAndCloseUntilCleared() {
+        val draft = "  QA-Draft-1228\n第二行  "
+        tap("笔记")
+        noteEditor.setText(draft)
+        noteEditor.setSelection(5)
+        for (entry in listOf("展开侧栏", "笔记")) {
+            tap("收起侧栏")
+            tap(entry)
+            assertEquals(draft, noteEditor.text.toString())
+            assertEquals(5, noteEditor.selectionStart)
+        }
+        tap("关闭")
+        tap("笔记")
+        assertEquals(draft, noteEditor.text.toString())
+        noteEditor.text.clear()
+        assertTrue(reader.onBack())
+        tap("笔记")
+        assertTrue(noteEditor.text.isEmpty())
+        assertTrue(session.progress.notes.isEmpty())
+    }
+
+    @Test fun noteDraftStaysWithItsSourceThroughTabChangesAndExcerptUntilSaved() {
+        tap("笔记")
+        noteEditor.setText("全页草稿")
+        tap("关闭")
+        selectCenter()
+        tap("笔记")
+        assertTrue(noteEditor.text.isEmpty())
+        noteEditor.setText("选区草稿")
+        tap("伴读")
+        tap("笔记")
+        assertEquals("选区草稿", noteEditor.text.toString())
+        tap("摘录")
+        await { session.progress.notes.size == 1 }
+        assertEquals("选区草稿", noteEditor.text.toString())
+        tap("保存笔记")
+        await { session.progress.notes.size == 2 }
+        assertEquals("选区草稿", session.progress.notes.last().text)
+        assertEquals(Region(0.25f, 0.25f, 0.75f, 0.75f), session.progress.notes.last().pin?.region)
+        tap("关闭")
+        tap("笔记")
+        assertTrue(noteEditor.text.isEmpty())
+        tap("关闭")
+        tap("清除选区")
+        tap("笔记")
+        assertEquals("全页草稿", noteEditor.text.toString())
+    }
+
+    @Test fun savingANoteKeepsEditsMadeBeforeTheSaveCompletes() {
+        tap("笔记")
+        noteEditor.setText("提交这一段")
+        tap("保存笔记")
+        noteEditor.setText("继续写下一段")
+        tap("收起侧栏")
+        await { session.progress.notes.size == 1 }
+        assertEquals("提交这一段", session.progress.notes.single().text)
+        assertTrue(text("展开侧栏") != null)
+        tap("笔记")
+        assertEquals("继续写下一段", noteEditor.text.toString())
+    }
+
+    @Test fun toolbarResumesTheOriginalNoteAfterPagingAndSavingWhileClosedClearsIt() {
+        tap("笔记")
+        noteEditor.setText("第 3 页的想法")
+        reader.goTo(1)
+        tap("笔记")
+        assertEquals("第 3 页的想法", noteEditor.text.toString())
+        tap("保存笔记")
+        tap("关闭")
+        await { session.progress.notes.size == 1 }
+        assertEquals(2, session.progress.notes.single().page)
+        assertTrue(reader.descendants.none { it is EditText })
+        reader.goTo(2)
+        tap("笔记")
+        assertTrue(noteEditor.text.isEmpty())
+    }
+
+    @Test fun lightExportAndClipboardCarryNoPictures() {
+        tap("笔记")
+        tap("摘录")
+        await { session.progress.notes.size == 1 }
+        tap("导出纯文字")
+        await { session.markdown.isNotEmpty() }
+        val light = session.markdown
+        assertEquals("示例-研读笔记-纯文字.md", session.exported)
+        assertTrue(light.contains("## 第 3 页 [P.3]") && light.contains("> 正文片段 2"))
+        assertFalse(light.contains("base64"))
+        tap("复制纯文字")
+        val clipboard = reader.context.getSystemService(ClipboardManager::class.java)
+        assertEquals(light, clipboard.primaryClip!!.getItemAt(0).text.toString())
+        tap("导出 Markdown · 1 条")
+        await { session.markdown != light }
+        assertEquals("示例-研读笔记.md", session.exported)
+        assertTrue(session.markdown.length > light.length + 1000)
+    }
+
+    @Test fun pageWithoutTextFallsBackToThePictureAndSaysSo() {
+        PageProcessor.scanned = true
+        selectCenter()
+        tap("笔记")
+        tap("摘录")
+        await { session.progress.notes.size == 1 }
+        val note = session.progress.notes.single()
+        assertEquals(IMAGE_EXCERPT, note.text)
+        assertTrue(File(session.directory, note.pin!!.image).length() > 0)
+        assertEquals("未提取到文字，已保存为图像摘录", session.lastMessage)
+        tap("检索")
+        reader.descendants.filterIsInstance<EditText>().single().setText("正文")
+        tap("查找")
+        await { text("没有可检索的文字，这可能是扫描文档") != null }
+    }
+
     private class TestSession(override val directory: File, input: File) : ReaderSession, Inference, Panels {
         override val scope = MainScope()
         override val book = Book("fixture", "示例", Kind.PDF, input)
@@ -334,11 +561,18 @@ class StudyReaderTest {
         var lastMessage = ""
         var answer: String? = null
         var markdown = ""
+        var exported = ""
+        var bookmarked: () -> Unit = {}
         var prompt = ""
         var firstPixel = 0
 
         override fun report(page: Int, total: Int, comic: ComicView?) {
             progress = progress.copy(page = page, total = total)
+        }
+
+        override fun toggleBookmark(page: Int) {
+            progress = progress.withBookmark(page)
+            bookmarked()
         }
 
         override fun updateCaptions(captions: List<Caption>) = error("Unexpected comic translation")
@@ -365,6 +599,7 @@ class StudyReaderTest {
 
         override fun export(name: String, markdown: String) {
             check(name.endsWith(".md") && Looper.myLooper() == Looper.getMainLooper())
+            exported = name
             this.markdown = markdown
         }
 

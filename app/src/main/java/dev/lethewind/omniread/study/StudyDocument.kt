@@ -8,6 +8,7 @@ import android.graphics.Matrix
 import android.graphics.Point
 import android.graphics.RectF
 import android.graphics.pdf.PdfRenderer
+import android.graphics.pdf.content.PdfPageTextContent
 import android.graphics.pdf.models.selection.SelectionBoundary
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -21,6 +22,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -32,6 +34,7 @@ internal class StudyDocument(
     private val book: Book,
     private val directory: File,
     private val assets: AssetManager,
+    private val rules: SelectionRules = SelectionRules(),
 ) {
     // Older renderers allow only one open page. Close waits for the same lock on IO.
     private val lock = Mutex()
@@ -179,23 +182,41 @@ internal class StudyDocument(
     private fun extract(page: PdfRenderer.Page, region: Region): String {
         val content = page.textContents
         if (region == wholePage) return content.joinToString("\n") { it.text }.trim()
-        val box = RectF(
-            region.left * page.width, region.top * page.height,
-            region.right * page.width, region.bottom * page.height,
-        )
-        // Some platform versions expose whole-page text without per-run bounds.
-        val selected = if (content.any { it.bounds.isNotEmpty() }) {
+        if (content.all { it.text.isBlank() }) return ""
+        // Some platform versions expose the page as one run without bounds. Selecting
+        // all of its characters yields the same text with one box per printed line.
+        val runs = if (content.any { it.bounds.isNotEmpty() }) {
             content
         } else {
-            page.selectContent(
-                SelectionBoundary(Point(box.left.toInt(), box.top.toInt())),
-                SelectionBoundary(Point(box.right.toInt(), box.bottom.toInt())),
-            )?.selectedTextContents.orEmpty()
+            page.selectContent(SelectionBoundary(0), SelectionBoundary(content.sumOf { it.text.length }))
+                ?.selectedTextContents.orEmpty()
         }
-        // A single text run can span both columns. A crop may include only complete,
-        // verifiably contained runs. Unbounded selections use the crop image alone.
-        return selected.filter { run ->
-            run.bounds.isNotEmpty() && run.bounds.all { !it.isEmpty && box.contains(it) }
-        }.joinToString("\n") { it.text }.trim()
+        val layout = TextLayout(page.size, runs.flatMap(::lines), rules)
+        return layout.select(region).map { row ->
+            row.mapNotNull { it.text ?: textAt(page, it.box) }.joinToString(" ")
+        }.filter { it.isNotBlank() }.joinToString("\n")
+    }
+
+    @RequiresApi(35)
+    private fun lines(run: PdfPageTextContent): List<TextLine> {
+        val boxes = run.bounds.filterNot { it.isEmpty }.map { PageBox(it.left, it.top, it.right, it.bottom) }
+        val texts = if (boxes.size == 1) listOf(run.text.trim())
+            else run.text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        return boxes.mapIndexed { index, box -> TextLine(box, if (texts.size == boxes.size) texts[index] else null) }
+    }
+
+    /** Reads one line by itself when a run does not say which of its words belong to which box. */
+    @RequiresApi(35)
+    private fun textAt(page: PdfRenderer.Page, box: PageBox): String? {
+        val middle = ((box.top + box.bottom) / 2).roundToInt()
+        val found = page.selectContent(
+            SelectionBoundary(Point(box.left.roundToInt(), middle)),
+            SelectionBoundary(Point(box.right.roundToInt(), middle)),
+        )?.selectedTextContents.orEmpty()
+        // The platform snaps to the nearest words, so accept only what really lies on this line.
+        val line = RectF(box.left - 2, box.top, box.right + 2, box.bottom)
+        return found.filter { run ->
+            run.bounds.isNotEmpty() && run.bounds.all { line.contains(it.centerX(), it.centerY()) && it.width() <= line.width() }
+        }.joinToString(" ") { it.text.trim() }.ifBlank { null }
     }
 }

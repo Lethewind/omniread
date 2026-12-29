@@ -340,7 +340,40 @@ class DeskVisualTest {
         click("显示")
         pressPageKey(KeyEvent.KEYCODE_DPAD_UP)
         assertEquals(1, state.reading(book.id).page)
-        assertFalse(desk.interceptPageKey(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_UP)))
+        pressPageKey(KeyEvent.KEYCODE_VOLUME_UP)
+        assertEquals(0, state.reading(book.id).page)
+        pressPageKey(KeyEvent.KEYCODE_VOLUME_DOWN)
+        assertEquals(1, state.reading(book.id).page)
+    }
+
+    @Test fun searchBookmarksAndNotesPanesFitTheirContent() = withDesk {
+        val book = open(Kind.PDF)
+        val paper = reader.descendants.filterIsInstance<StudyPageView>().single()
+        settle()
+        val full = paper.width
+        click("检索")
+        reader.descendants.filterIsInstance<EditText>().single().setText("reading")
+        click("查找")
+        await("search hits") { reader.descendants.filterIsInstance<ListView>().any { it.childCount > 0 } }
+        settle()
+        capture("29-search", 1000)
+        click("加书签")
+        click("书签")
+        settle()
+        assertEquals(setOf(0), state.reading(book.id).bookmarks)
+        assertTrue(reader.descendants.any { it is TextView && it.text == "取消收藏第 1 页" })
+        capture("30-bookmarks", 1000)
+        click("移除书签")
+        assertTrue(state.reading(book.id).bookmarks.isEmpty())
+        click("笔记")
+        click("摘录")
+        await("excerpt") { state.reading(book.id).notes.size == 1 }
+        settle()
+        capture("31-notes", 1000)
+        click("收起侧栏")
+        settle()
+        assertEquals(full, paper.width)
+        capture("32-collapsed", 1000)
     }
 
     @Test fun verticalKeysStayWithContentsEditorsAndDrawer() = withDesk {
@@ -352,7 +385,7 @@ class DeskVisualTest {
                 assertEquals(1, state.reading(book.id).page)
             }
         }
-        for (panel in listOf("目录", "伴读", "笔记")) {
+        for (panel in listOf("目录", "检索", "伴读", "笔记")) {
             click(panel)
             settle()
             if (panel == "目录") checkNavigation()

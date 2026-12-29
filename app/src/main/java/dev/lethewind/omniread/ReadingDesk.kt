@@ -1,20 +1,27 @@
 package dev.lethewind.omniread
 
 import android.app.Activity
+import android.app.Dialog
 import android.content.Context
 import android.net.Uri
 import android.transition.Fade
 import android.transition.TransitionManager
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.KeyboardShortcutGroup
+import android.view.Menu
+import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.Window
 import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.core.view.ViewCompat
+import androidx.lifecycle.findViewTreeLifecycleOwner
 import dev.lethewind.omniread.comic.ComicReader
 import dev.lethewind.omniread.comic.ComicView
 import dev.lethewind.omniread.library.BookLibrary
@@ -38,6 +45,53 @@ internal fun Context.studyDirectory(book: Book) =
 // Resolve the live desk in this window, including when it is nested inside AndroidView.
 internal fun Activity.dispatchPageKey(event: KeyEvent): Boolean =
     findViewById<ReadingDesk>(R.id.reading_desk)?.interceptPageKey(event) == true
+
+internal val View.isTextInputFocused: Boolean
+    get() {
+        val focus = rootView.findFocus()
+        return focus is EditText || focus?.onCheckIsTextEditor() == true
+    }
+
+private fun View.hostWindow(): Window? {
+    val decor = rootView
+    // An AndroidView in a separate container can share the launch activity's context.
+    val ownerWindow = when (val owner = decor.findViewTreeLifecycleOwner()) {
+        is Dialog -> owner.window
+        is Activity -> owner.window
+        else -> null
+    }
+    if (ownerWindow?.peekDecorView() === decor) return ownerWindow
+    val activityWindow = context.hostActivity()?.window
+    if (activityWindow?.peekDecorView() === decor) return activityWindow
+
+    // A plain DecorView may expose no lifecycle owner. This framework field is optional.
+    return runCatching {
+        val field = decor.javaClass.getDeclaredField("mWindow")
+        field.isAccessible = true
+        field.get(decor) as? Window
+    }.getOrNull()?.takeIf { it.peekDecorView() === decor }
+}
+
+private class PageKeyCallback(
+    private val window: Window,
+    private val original: Window.Callback,
+    private var desk: ReadingDesk?,
+) : Window.Callback by original {
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        desk?.interceptPageKey(event) == true || original.dispatchKeyEvent(event)
+
+    // Kotlin delegation skips the two Java default methods on Window.Callback.
+    override fun onPointerCaptureChanged(hasCapture: Boolean) = original.onPointerCaptureChanged(hasCapture)
+
+    override fun onProvideKeyboardShortcuts(data: MutableList<KeyboardShortcutGroup>, menu: Menu?, deviceId: Int) =
+        original.onProvideKeyboardShortcuts(data, menu, deviceId)
+
+    fun detach() {
+        // A later wrapper may retain this callback or already own the window.
+        desk = null
+        if (window.callback === this) window.callback = original
+    }
+}
 
 class ReadingDesk(context: Context) : FrameLayout(context) {
     private val library: Library = BookLibrary(context.applicationContext)
@@ -63,6 +117,8 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
     }
 
     private val drawer = Drawer(context, ::focusDrawer)
+    private var pageKeyCallback: PageKeyCallback? = null
+    private val unhandledKey = ViewCompat.OnUnhandledKeyEventListenerCompat { _, event -> interceptPageKey(event) }
 
     init {
         id = R.id.reading_desk
@@ -76,6 +132,14 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        // PhoneWindow can route volume to media immediately if the host callback declines it.
+        val window = hostWindow()
+        val original = window?.callback
+        if (original != null) {
+            pageKeyCallback = PageKeyCallback(window, original, this)
+            window.callback = pageKeyCallback
+        }
+        ViewCompat.addOnUnhandledKeyEventListener(this, unhandledKey)
         scope = MainScope()
         dialogs = DeskDialogs(context, scope, store, bridge, library, drawer, ::refresh, ::addAndOpen, ::removeBook)
         shelf = Shelf(context, library, scope, dialogs, ::pick, ::openBook)
@@ -127,7 +191,14 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
             if (view !== drawer) view.descendantFocusability = if (open) FOCUS_BLOCK_DESCENDANTS else FOCUS_BEFORE_DESCENDANTS
         }
         back.isEnabled = open || session != null
-        if (!open) session?.reader?.requestFocus()
+        if (!open) {
+            drawer.clearFocus()
+            focusReader()
+        }
+    }
+
+    private fun focusReader() {
+        if (!isTextInputFocused) session?.reader?.requestFocus()
     }
 
     private fun refresh() = shelf.display(books, store.state)
@@ -245,9 +316,8 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
 
     private fun handleReaderKey(event: KeyEvent): Boolean {
         val reader = session?.reader ?: return false
-        if (drawer.isOpen || loading.isShown || !reader.isShown) return false
-        val focus = rootView.findFocus()
-        if (focus is EditText || focus?.onCheckIsTextEditor() == true) return false
+        if (drawer.isOpen || loading.isShown || !reader.isShown || windowVisibility != VISIBLE) return false
+        if (isTextInputFocused) return false
         return reader.handleKey(event)
     }
 
@@ -259,6 +329,9 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
         handleReaderKey(event) || super.dispatchKeyEvent(event)
 
     override fun onDetachedFromWindow() {
+        ViewCompat.removeOnUnhandledKeyEventListener(this, unhandledKey)
+        pageKeyCallback?.detach()
+        pageKeyCallback = null
         dialogs.close()
         back.remove()
         documents?.close()
@@ -283,7 +356,7 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
         }
         var reader: Reader? = null
         private val bar = ReadingBar(
-            context, book, ::closeReader, ::bookmark,
+            context, book, ::closeReader, { toggleBookmark(progress.page) },
             { dialogs.bookmarks(progress) { reader?.goTo(it) } }, dialogs::settings
         )
 
@@ -295,16 +368,14 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
             shelf.visibility = GONE
             addView(content, indexOfChild(drawer))
             back.isEnabled = true
-            reader?.requestFocus()
+            focusReader()
         }
 
-        private fun bookmark() {
-            val page = progress.page
-            store.changeBook(book.id) {
-                val marked = it.bookmarks
-                it.copy(bookmarks = if (page in marked) marked - page else marked + page)
-            }
+        override fun toggleBookmark(page: Int) {
+            if (session !== this) return
+            store.changeBook(book.id) { it.withBookmark(page) }
             bar.update(progress)
+            reader?.bookmarksChanged()
         }
 
         override fun report(page: Int, total: Int, comic: ComicView?) {

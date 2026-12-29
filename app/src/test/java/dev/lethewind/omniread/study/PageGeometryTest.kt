@@ -2,6 +2,7 @@ package dev.lethewind.omniread.study
 
 import dev.lethewind.omniread.Region
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -69,5 +70,15 @@ class PageGeometryTest {
         assertEquals(point.left, projected.left, 0.001f)
         assertEquals(point.top, projected.top, 0.001f)
         assertTrue(tile.scale >= current.zoom)
+    }
+
+    @Test fun swipeLeavesAZoomedPageOnlyAtItsVisibleEdge() {
+        assertTrue(fit.leftEdge && fit.rightEdge)
+        val zoomed = Viewport(page, 600, 800).zoomBy(2f)
+        assertFalse(zoomed.leftEdge || zoomed.rightEdge)
+        assertTrue(zoomed.pan(5000f, 0f).run { leftEdge && !rightEdge })
+        assertTrue(zoomed.pan(-5000f, 0f).run { rightEdge && !leftEdge })
+        // A tall sheet that still fits sideways has nothing to pan to.
+        assertTrue(fit.zoomBy(1.5f).run { leftEdge && rightEdge })
     }
 }

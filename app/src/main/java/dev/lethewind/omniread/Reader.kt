@@ -46,6 +46,9 @@ data class Progress(
     val comic: ComicView? = null,
 )
 
+fun Progress.withBookmark(page: Int): Progress =
+    copy(bookmarks = if (page in bookmarks) bookmarks - page else bookmarks + page)
+
 enum class Engine { OFFLINE, OPENAI, HOMEWIN }
 
 interface Inference {
@@ -72,16 +75,19 @@ interface ReaderSession {
     val panels: Panels
     fun report(page: Int, total: Int, comic: ComicView? = null)
     fun updateStudy(pins: List<Pin>, notes: List<Note>)
+    /** Every change is followed by [Reader.bookmarksChanged]. */
+    fun toggleBookmark(page: Int)
     fun updateCaptions(captions: List<Caption>)
     fun toggleChrome()
     fun message(text: String)
-    /** Write a Markdown file with inline images to a location selected by the user. */
+    /** Write a Markdown file to a location selected by the user. */
     fun export(name: String, markdown: String)
 }
 
 abstract class Reader(context: Context) : FrameLayout(context), Closeable {
     abstract fun goTo(page: Int)
     open fun handleKey(event: KeyEvent): Boolean = false
+    open fun bookmarksChanged() = Unit
     open fun onBack(): Boolean = false
     override fun close() = Unit
 }

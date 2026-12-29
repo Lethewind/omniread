@@ -1,12 +1,13 @@
 package dev.lethewind.omniread.study
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewTreeObserver
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -22,6 +23,7 @@ import dev.lethewind.omniread.command
 import dev.lethewind.omniread.describe
 import dev.lethewind.omniread.divide
 import dev.lethewind.omniread.dp
+import dev.lethewind.omniread.isTextInputFocused
 import dev.lethewind.omniread.label
 import dev.lethewind.omniread.panels.FloatingPanels
 import dev.lethewind.omniread.row
@@ -58,6 +60,9 @@ class StudyReader(
     private var tools = emptyList<Any>()
     private var percentage: TextView? = null
     init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+        defaultFocusHighlightEnabled = false
         clipChildren = false
         content.clipChildren = false
         val canvas = FrameLayout(context).apply {
@@ -79,8 +84,11 @@ class StudyReader(
         })
         toolbar.visibility = GONE
         page.isFocusable = true
+        page.isFocusableInTouchMode = true
+        page.defaultFocusHighlightEnabled = false
         page.setOnClickListener {
             if (arranging) arrange(false) else {
+                focusPage()
                 session.toggleChrome()
                 if (count > 0) showTools(toolbar.visibility != VISIBLE)
             }
@@ -134,7 +142,12 @@ class StudyReader(
     private fun ready(total: Int) {
         count = total
         state = StudyNotes(session.progress, total)
-        sidebar = StudySidebar(context, scope, session, document, state, total, ::jump, ::record, ::exportNotes)
+        sidebar = StudySidebar(
+            context, scope, session, document, state, total, { page.page }, ::jump, ::visit, ::record, ::exportNotes,
+        ) {
+            updateTools()
+            if (!sidebar.isVisible) focusPage()
+        }
         content.addView(sidebar, LinearLayout.LayoutParams(sidebarWidth(width), LayoutParams.MATCH_PARENT).apply {
             setMargins(context.dp(4), context.dp(6), context.dp(20), context.dp(10))
         })
@@ -143,6 +156,12 @@ class StudyReader(
         goTo(requested)
         if (state.pins != session.progress.pins) persist()
         showPanels()
+        focusPage()
+    }
+
+    // Volume keys keep touch mode active, so the page must be focusable before the first key.
+    private fun focusPage() {
+        if (isShown && !isTextInputFocused) page.requestFocus()
     }
 
     private fun sidebarWidth(available: Int): Int {
@@ -166,13 +185,14 @@ class StudyReader(
     private fun arrange(open: Boolean) {
         arranging = open
         updateTools()
+        if (!open) focusPage()
     }
 
     private fun updateTools() {
         if (count == 0) return
         // Pinching reports every step, so only the number may change then.
         percentage?.text = "${page.percentage}%"
-        val next = listOf(arranging, page.selecting, page.region != null, page.paper)
+        val next = listOf(arranging, page.selecting, page.region != null, page.paper, sidebar.collapsed)
         if (tools == next) return
         tools = next
         percentage = null
@@ -182,6 +202,8 @@ class StudyReader(
 
     private fun LinearLayout.studyTools() {
         tool(R.drawable.ic_contents, "目录") { sidebar.contents(page.page) }
+        tool(R.drawable.ic_search, "检索") { sidebar.search() }
+        tool(R.drawable.ic_marks, "书签") { sidebar.bookmarks() }
         divide()
         tool(R.drawable.ic_back, "上页") { turn(-1) }
         tool(R.drawable.ic_forward, "下页") { turn(1) }
@@ -203,6 +225,7 @@ class StudyReader(
         tool(R.drawable.ic_appearance, "显示", active = arranging) { arrange(!arranging) }
         tool(R.drawable.ic_notes, "笔记") { (sidebar.source ?: currentSource())?.let(sidebar::notes) }
         command("伴读", R.drawable.ic_spark, primary = true) { (sidebar.source ?: currentSource())?.let(sidebar::companion) }
+        if (sidebar.collapsed) tool(R.drawable.ic_sidebar, "展开侧栏", active = true) { sidebar.expand() }
     }
 
     private fun LinearLayout.viewTools() {
@@ -241,9 +264,22 @@ class StudyReader(
 
     private fun jump(source: SourcePage) {
         if (!scope.isActive || source.page !in 0 until count) return
-        sidebar.hide()
+        sidebar.collapse()
+        show(source)
+    }
+
+    private fun visit(source: SourcePage) {
+        if (width < context.dp(960)) return jump(source)
+        if (scope.isActive && source.page in 0 until count) show(source)
+    }
+
+    private fun show(source: SourcePage) {
         page.show(source)
         session.report(source.page, count)
+    }
+
+    override fun bookmarksChanged() {
+        if (count > 0) sidebar.bookmarksChanged()
     }
 
     private fun turn(delta: Int) {
@@ -302,22 +338,41 @@ class StudyReader(
 
     private fun record(source: SourcePage, text: String?, saved: () -> Unit) = save {
         val pin = state.sourceFor(source) ?: document.save(source, false)
-        val body = text ?: document.text(source).text.ifBlank { "图像摘录" }
+        val body = text ?: document.text(source).text.ifBlank { IMAGE_EXCERPT }
         state.record(pin, body)
         persist()
-        session.message(if (text == null) "已保存摘录" else "已保存笔记")
+        session.message(when {
+            text != null -> "已保存笔记"
+            body == IMAGE_EXCERPT -> "未提取到文字，已保存为图像摘录"
+            else -> "已保存摘录"
+        })
         saved()
     }
 
-    private fun exportNotes(notes: List<Note>) {
+    private fun copyNotes(notes: List<Note>) {
+        val text = lightMarkdown(session.book.title, notes)
+        try {
+            val clipboard = checkNotNull(context.getSystemService(ClipboardManager::class.java))
+            clipboard.setPrimaryClip(ClipData.newPlainText("研读笔记", text))
+            session.message("已复制 ${notes.size} 条笔记")
+        } catch (_: RuntimeException) {
+            // The clipboard travels through a size-limited system transaction.
+            session.message("笔记过长，无法复制，请改用导出")
+        }
+    }
+
+    private fun exportNotes(notes: List<Note>, mode: NoteExport) {
+        if (mode == NoteExport.CLIPBOARD) return copyNotes(notes)
         if (exporting) return
         val title = session.book.title
         exporting = true
         scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) { markdown(title, notes, document::imageBytes) }
+                val result = withContext(Dispatchers.IO) {
+                    if (mode == NoteExport.LIGHT) lightMarkdown(title, notes) else markdown(title, notes, document::imageBytes)
+                }
                 val name = title.replace(Regex("""[\\/:*?"<>|]"""), "_").take(100)
-                session.export("$name-研读笔记.md", result)
+                session.export(if (mode == NoteExport.LIGHT) "$name-研读笔记-纯文字.md" else "$name-研读笔记.md", result)
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
@@ -341,23 +396,34 @@ class StudyReader(
         viewTreeObserver.addOnTouchModeChangeListener(touchModeListener)
     }
 
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus && count > 0 && !sidebar.isVisible && !rootView.hasFocus()) focusPage()
+    }
+
     override fun onDetachedFromWindow() {
         viewTreeObserver.removeOnTouchModeChangeListener(touchModeListener)
         super.onDetachedFromWindow()
     }
 
     override fun handleKey(event: KeyEvent): Boolean {
-        if (count == 0 || findFocus() is EditText) return false
-        if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN || event.keyCode == KeyEvent.KEYCODE_DPAD_UP) {
-            // Let the contents list and other focused side panes keep vertical navigation.
-            if (sidebar.isVisible && (sidebar.source == null || sidebar.hasFocus())) return false
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                turn(if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) 1 else -1)
-            }
+        if (count == 0 || isTextInputFocused) return false
+        val code = event.keyCode
+        val vertical = code == KeyEvent.KEYCODE_DPAD_DOWN || code == KeyEvent.KEYCODE_DPAD_UP
+        // Only the D-pad navigates a focused pane or the contents list.
+        if (vertical && sidebar.isVisible && (sidebar.source == null || sidebar.hasFocus())) return false
+        val step = when (code) {
+            KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_DPAD_DOWN -> 1
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_DPAD_UP -> -1
+            else -> 0
+        }
+        if (step != 0) {
+            // Claim repeats and key-up even at the page limits, before system volume handling.
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) turn(step)
             return true
         }
         if (event.action != KeyEvent.ACTION_DOWN) return false
-        when (event.keyCode) {
+        when (code) {
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_PAGE_UP -> turn(-1)
             KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_PAGE_DOWN -> turn(1)
             KeyEvent.KEYCODE_PLUS, KeyEvent.KEYCODE_EQUALS -> page.zoom(1.25f)

@@ -66,4 +66,43 @@ class StudyNotesTest {
         assertTrue(md.contains("全页"))
         assertTrue(md.contains("data:image/jpeg;base64,/9j/"))
     }
+
+    @Test fun lightExportKeepsStructureAndLeavesPicturesOut() = runBlocking {
+        val picture = ByteArray(400_000) { it.toByte() }
+        val whole = pin(0).copy(region = wholePage)
+        val notes = listOf(Note(2, "第一行\n\n第二行", pin(2)), Note(0, "旧版文本笔记"), Note(2, IMAGE_EXCERPT, pin(2)), Note(0, "概览", whole))
+        val light = lightMarkdown("测试<文档>", notes)
+        val full = markdown("测试<文档>", notes) { picture }
+        assertEquals("""
+            # 测试&lt;文档&gt; · 研读笔记
+
+            来源：《测试&lt;文档&gt;》 · 4 条
+
+            ## 第 1 页 [P.1]
+
+            - 位置：第 1 页 · 全页
+
+            > 旧版文本笔记
+
+            - 位置：第 1 页 · 全页
+
+            > 概览
+
+            ## 第 3 页 [P.3]
+
+            - 位置：第 3 页 · (20%, 0%) – (100%, 70%)
+
+            > 第一行
+            >
+            > 第二行
+
+            - 位置：第 3 页 · (20%, 0%) – (100%, 70%)
+
+            > 图像摘录，图片见原页或完整导出
+        """.trimIndent() + "\n", light)
+        assertFalse(light.contains("base64") || light.contains("![") || light.contains("crop2.png"))
+        assertEquals(3, Regex("data:image/png;base64,").findAll(full).count())
+        assertTrue(full.length > 3 * picture.size)
+        assertTrue(light.encodeToByteArray().size < 1024)
+    }
 }

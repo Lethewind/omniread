@@ -53,6 +53,10 @@ internal class Viewport(
     private fun pageX(x: Float) = (x - left) / pageWidth
     private fun pageY(y: Float) = (y - top) / pageHeight
 
+    /** Whether the sheet cannot move further to show more on that side. */
+    val leftEdge get() = left >= -0.5f
+    val rightEdge get() = left + pageWidth <= width + 0.5f
+
     fun resize(w: Int, h: Int) =
         Viewport(page, w, h, zoom, pageX(width / 2f), pageY(height / 2f))
 

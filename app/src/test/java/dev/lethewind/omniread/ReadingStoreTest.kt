@@ -66,4 +66,20 @@ class ReadingStoreTest {
         File(root, "reading.json").writeText("""{"progress":{"legacy":{"page":7,"extra":true}}}""")
         assertEquals(Progress(page = 7), ReadingStore { root }.load().reading("legacy"))
     }
+
+    @Test fun bookmarkTogglesPersistWithoutTouchingNotes() = runBlocking {
+        val root = temp.newFolder()
+        val store = ReadingStore { root }
+        store.load()
+        store.changeBook("paper") { it.copy(page = 4, total = 9, notes = listOf(Note(1, "对照"))) }
+        for (page in listOf(4, 7, 4, 2)) store.changeBook("paper") { it.withBookmark(page) }
+        withTimeout(5000) {
+            val saved = File(root, "reading.json")
+            while (runCatching { Json.decodeFromString<ShelfState>(saved.readText()) }.getOrNull() != store.state) delay(20)
+        }
+        val reopened = ReadingStore { root }.load().reading("paper")
+        assertEquals(setOf(2, 7), reopened.bookmarks)
+        assertEquals(4, reopened.page)
+        assertEquals("对照", reopened.notes.single().text)
+    }
 }

@@ -62,8 +62,19 @@ internal class StudyNotes(progress: Progress, pageCount: Int) {
     }
 }
 
+internal enum class NoteExport { FULL, LIGHT, CLIPBOARD }
+
+/** Stands in for the words of an excerpt that has none. */
+internal const val IMAGE_EXCERPT = "图像摘录"
+
+private fun plainTitle(title: String) =
+    title.lineSequence().joinToString(" ").replace("<", "&lt;").replace(">", "&gt;")
+
+private fun StringBuilder.quote(text: String) = text.lineSequence().forEach { appendLine("> $it".trimEnd()) }
+
+/** Self-contained: every excerpt carries its original picture. */
 internal suspend fun markdown(title: String, notes: List<Note>, image: suspend (Pin) -> ByteArray): String {
-    val source = title.lineSequence().joinToString(" ").replace("<", "&lt;").replace(">", "&gt;")
+    val source = plainTitle(title)
     return buildString {
         appendLine("# $source · 研读笔记")
         notes.forEachIndexed { index, note ->
@@ -79,7 +90,7 @@ internal suspend fun markdown(title: String, notes: List<Note>, image: suspend (
             }
             appendLine()
             appendLine()
-            note.text.lineSequence().forEach { appendLine("> $it") }
+            quote(note.text)
             if (pin != null) {
                 val bytes = image(pin)
                 val type = when (bytes.firstOrNull()?.toInt()?.and(255)) {
@@ -92,6 +103,25 @@ internal suspend fun markdown(title: String, notes: List<Note>, image: suspend (
                 append(Base64.getEncoder().encodeToString(bytes))
                 appendLine(")")
             }
+        }
+    }
+}
+
+/** Text only, grouped by page, for pasting into a knowledge base. */
+internal fun lightMarkdown(title: String, notes: List<Note>): String = buildString {
+    val source = plainTitle(title)
+    appendLine("# $source · 研读笔记")
+    appendLine()
+    appendLine("来源：《$source》 · ${notes.size} 条")
+    for ((page, entries) in notes.groupBy { it.page }.toSortedMap()) {
+        appendLine()
+        appendLine("## 第 ${page + 1} 页 ${citation(page)}")
+        for (note in entries) {
+            val origin = note.pin?.let { SourcePage(it) } ?: SourcePage(page)
+            appendLine()
+            appendLine("- 位置：${origin.label}")
+            appendLine()
+            quote(if (note.text == IMAGE_EXCERPT) "$IMAGE_EXCERPT，图片见原页或完整导出" else note.text)
         }
     }
 }

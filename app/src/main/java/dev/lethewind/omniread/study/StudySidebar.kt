@@ -1,12 +1,15 @@
 package dev.lethewind.omniread.study
 
 import android.content.Context
+import android.graphics.Typeface
 import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.TextUtils
 import android.text.style.AbsoluteSizeSpan
+import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -18,6 +21,8 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
+import androidx.core.view.children
+import androidx.core.widget.doAfterTextChanged
 import dev.lethewind.omniread.Engine
 import dev.lethewind.omniread.Glass
 import dev.lethewind.omniread.Ink
@@ -28,6 +33,7 @@ import dev.lethewind.omniread.ReaderSession
 import dev.lethewind.omniread.action
 import dev.lethewind.omniread.append
 import dev.lethewind.omniread.column
+import dev.lethewind.omniread.describe
 import dev.lethewind.omniread.dp
 import dev.lethewind.omniread.editor
 import dev.lethewind.omniread.glass
@@ -43,10 +49,12 @@ import dev.lethewind.omniread.unwrapped
 import dev.lethewind.omniread.whiteCapsule
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal class StudySidebar(
     context: Context,
@@ -55,14 +63,26 @@ internal class StudySidebar(
     private val document: StudyDocument,
     private val state: StudyNotes,
     private val pageCount: Int,
+    private val currentPage: () -> Int,
     private val jump: (SourcePage) -> Unit,
+    /** Follows a search hit. The list may stay beside the page while there is room for both. */
+    private val visit: (SourcePage) -> Unit,
     private val record: (SourcePage, String?, () -> Unit) -> Unit,
-    private val export: (List<Note>) -> Unit,
+    private val export: (List<Note>, NoteExport) -> Unit,
+    private val changed: () -> Unit,
 ) : LinearLayout(context) {
     private val gap = context.dp(12)
     private var pane: CoroutineScope? = null
-    var source: SourcePage? = null
-        private set
+    private var tab: Tab? = null
+    private var target: SourcePage? = null
+    private var stowed = emptyList<View>()
+    private var found: SearchResult? = null
+    // A pin and the same selection on the page share a draft for this reading session.
+    private val drafts = mutableMapOf<SourcePage, String>()
+
+    /** What an open companion or notes pane refers to. A collapsed one must not capture a new selection. */
+    val source get() = target.takeIf { visibility == VISIBLE }
+    val collapsed get() = stowed.isNotEmpty()
 
     init {
         orientation = VERTICAL
@@ -73,48 +93,88 @@ internal class StudySidebar(
     }
 
     fun hide() {
+        if (pane == null) return
+        clear()
+        changed()
+    }
+
+    private fun clear() {
         pane?.cancel()
         pane = null
-        source = null
-        if (hasFocus()) context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(windowToken, 0)
+        tab = null
+        target = null
+        stowed = emptyList()
+        dismissKeyboard()
         removeAllViews()
         visibility = GONE
     }
 
-    private enum class Tab(val title: String, val icon: Int) {
-        COMPANION("伴读", R.drawable.ic_spark), NOTES("笔记", R.drawable.ic_notes)
+    private fun dismissKeyboard() {
+        if (hasFocus()) context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(windowToken, 0)
     }
 
-    private fun open(target: SourcePage? = null, tab: Tab? = null): CoroutineScope {
-        hide()
-        source = target
+    /** Gives the whole width back to the page. Drafts, answers and scroll positions stay as they are. */
+    fun collapse() {
+        if (pane == null || collapsed) return
+        dismissKeyboard()
+        stowed = children.toList()
+        removeAllViews()
+        visibility = GONE
+        changed()
+    }
+
+    fun expand() {
+        if (!collapsed) return
+        // Bookmarks may have changed from the reading bar in the meantime.
+        if (tab == Tab.BOOKMARKS) return bookmarks()
+        val views = stowed
+        stowed = emptyList()
+        views.forEach(::addView)
+        visibility = VISIBLE
+        changed()
+    }
+
+    private enum class Tab(val title: String, val icon: Int = 0) {
+        CONTENTS("目录"), SEARCH("检索"), BOOKMARKS("书签"),
+        COMPANION("伴读", R.drawable.ic_spark), NOTES("笔记", R.drawable.ic_notes),
+    }
+
+    private fun show(tab: Tab, target: SourcePage?) {
+        when (tab) {
+            Tab.CONTENTS -> contents(currentPage())
+            Tab.SEARCH -> search()
+            Tab.BOOKMARKS -> bookmarks()
+            Tab.COMPANION -> target?.let(::companion)
+            Tab.NOTES -> target?.let(::notes)
+        }
+    }
+
+    private fun open(tab: Tab, target: SourcePage? = null): CoroutineScope {
+        clear()
+        this.tab = tab
+        this.target = target
         val active = CoroutineScope(scope.coroutineContext + Job(scope.coroutineContext[Job]))
         pane = active
         visibility = VISIBLE
         addView(context.row().apply {
-            if (tab == null || target == null) {
-                addView(context.label("目录与缩略图", 19, bold = true), weighted())
-            } else {
-                addView(context.row().apply {
-                    val inset = context.dp(3)
-                    setPadding(inset, inset, inset, inset)
-                    background = context.rounded(Glass.well, PILL)
-                    for (entry in Tab.entries) {
-                        addView(context.action(entry.title) {
-                            if (entry != tab) {
-                                if (entry == Tab.NOTES) notes(target) else companion(target)
-                            }
-                        }.apply {
-                            minHeight = context.dp(40)
-                            select(entry == tab)
-                            glyph(entry.icon, if (entry == tab) Ink.accent else Ink.muted, 17)
-                        })
-                    }
-                })
-                addView(View(context), LayoutParams(0, 1, 1f))
-            }
-            addView(context.iconAction(R.drawable.ic_close, "关闭", tap = ::hide))
+            addView(context.row().apply {
+                val inset = context.dp(3)
+                setPadding(inset, inset, inset, inset)
+                background = context.rounded(Glass.well, PILL)
+                // Finding a place and working on a source are separate groups.
+                for (entry in Tab.entries.filter { (it.icon == 0) == (tab.icon == 0) }) {
+                    addView(context.action(entry.title) { if (entry != tab) show(entry, target) }.apply {
+                        minHeight = context.dp(40)
+                        select(entry == tab)
+                        if (entry.icon != 0) glyph(entry.icon, if (entry == tab) Ink.accent else Ink.muted, 17)
+                    })
+                }
+            })
+            addView(View(context), LayoutParams(0, 1, 1f))
+            addView(context.iconAction(R.drawable.ic_sidebar, "收起侧栏", 40, ::collapse))
+            addView(context.iconAction(R.drawable.ic_close, "关闭", 40, ::hide))
         }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        changed()
         return active
     }
 
@@ -147,7 +207,7 @@ internal class StudySidebar(
         }
 
     fun contents(current: Int) {
-        val active = open()
+        val active = open(Tab.CONTENTS)
         val page = input("页码（1–$pageCount）").apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             imeOptions = EditorInfo.IME_ACTION_GO
@@ -165,13 +225,101 @@ internal class StudySidebar(
             addView(page, weighted())
             append(context.action("跳转", true, tap = ::go))
         })
-        addView(entries(active, null, current = current).apply { setSelection(current) }, listParams())
+        addView(entries(active, List(pageCount, ::SourcePage), current = current).apply { setSelection(current) }, listParams())
+    }
+
+    private fun hint(text: String) = context.label(text, 14, Ink.muted).apply {
+        gravity = Gravity.CENTER
+        setLineSpacing(context.dp(5).toFloat(), 1f)
+    }
+
+    fun search() {
+        val active = open(Tab.SEARCH)
+        val status = context.label("", 13, Ink.muted).apply { setLineSpacing(context.dp(3).toFloat(), 1f) }
+        val results = ListView(context).apply {
+            divider = null
+            dividerHeight = context.dp(4)
+            isVerticalScrollBarEnabled = false
+            selector = context.rounded(Glass.fill, 16)
+        }
+        fun display(result: SearchResult) {
+            status.text = result.summary
+            results.adapter = object : BaseAdapter() {
+                override fun getCount() = result.hits.size
+                override fun getItem(position: Int) = result.hits[position]
+                override fun getItemId(position: Int) = position.toLong()
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup) =
+                    (convertView as? HitRow ?: HitRow()).apply { bind(result.hits[position]) }
+            }
+            results.setOnItemClickListener { _, _, position, _ -> visit(SourcePage(result.hits[position].page)) }
+        }
+        val keyword = context.editor("输入关键词", single = true).apply {
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setText(found?.query.orEmpty())
+        }
+        var running: Job? = null
+        fun run() {
+            val query = keyword.text.toString().trim()
+            if (query.isEmpty()) {
+                keyword.requestFocus()
+                session.message("请输入要查找的关键词")
+                return
+            }
+            running?.cancel()
+            dismissKeyboard()
+            status.text = "正在检索…"
+            results.adapter = null
+            running = active.launch {
+                try {
+                    val result = withContext(Dispatchers.Default) {
+                        searchPages(query, pageCount) { document.text(SourcePage(it)) }
+                    }
+                    found = result
+                    display(result)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    status.text = "检索失败，请重试"
+                }
+            }
+        }
+        keyword.setOnEditorActionListener { _, _, _ ->
+            run()
+            true
+        }
+        item(context.row().apply {
+            addView(keyword, weighted())
+            append(context.action("查找", true, tap = ::run))
+        })
+        item(status)
+        addView(results, listParams())
+        val previous = found
+        if (previous == null) status.text = "在整份文档中查找，不区分大小写。" else display(previous)
+    }
+
+    fun bookmarks() {
+        val active = open(Tab.BOOKMARKS)
+        val page = currentPage()
+        val pages = session.progress.bookmarks.filter { it in 0 until pageCount }.sorted()
+        val marked = page in pages
+        item(context.action(
+            if (marked) "取消收藏第 ${page + 1} 页" else "收藏第 ${page + 1} 页", !marked,
+            if (marked) R.drawable.ic_bookmark_on else R.drawable.ic_bookmark,
+        ) { session.toggleBookmark(page) })
+        if (pages.isEmpty()) addView(hint("收藏的页面会列在这里，点选即可跳转。"), listParams())
+        else addView(entries(active, pages.map(::SourcePage), current = pages.indexOf(page)) {
+            session.toggleBookmark(it.page)
+        }, listParams())
+    }
+
+    fun bookmarksChanged() {
+        if (tab == Tab.BOOKMARKS && !collapsed) bookmarks()
     }
 
     private fun listParams() = LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = gap }
 
     fun companion(source: SourcePage) {
-        val active = open(source, Tab.COMPANION)
+        val active = open(Tab.COMPANION, source)
         item(sourceHeader(active, source))
         val talk = context.column()
         val scroll = ScrollView(context).apply {
@@ -242,7 +390,7 @@ internal class StudySidebar(
                             record(source, note) { if (active.isActive) notes(source) }
                         })
                         append(context.action("存为 Markdown") {
-                            export(listOf(Note(source.page, note, source.pin)))
+                            export(listOf(Note(source.page, note, source.pin)), NoteExport.FULL)
                         })
                     })
                 } catch (error: CancellationException) {
@@ -292,57 +440,94 @@ internal class StudySidebar(
     }
 
     fun notes(source: SourcePage) {
-        val active = open(source, Tab.NOTES)
+        // A page turn may have stowed an unfinished note about the previous page.
+        val resumeDraft = collapsed && target?.copy(pin = null) in drafts
+        if (tab == Tab.NOTES && (target == source || resumeDraft)) return expand()
+        showNotes(source)
+    }
+
+    private fun refreshNotes() {
+        if (tab != Tab.NOTES) return
+        val wasCollapsed = collapsed
+        showNotes(checkNotNull(target))
+        if (wasCollapsed) collapse()
+    }
+
+    private fun showNotes(source: SourcePage) {
+        val active = open(Tab.NOTES, source)
         item(sourceHeader(active, source))
+        val key = source.copy(pin = null)
         val editor = input("记录想法…").apply {
             minLines = 2
             gravity = Gravity.TOP
+            drafts[key]?.let {
+                setText(it)
+                setSelection(it.length)
+            }
+            doAfterTextChanged { body ->
+                if (body.isNullOrEmpty()) drafts.remove(key) else drafts[key] = body.toString()
+            }
         }
         item(editor)
         item(context.row().apply {
             addView(context.action("摘录", icon = R.drawable.ic_quote) {
-                record(source, null) { if (active.isActive) notes(source) }
+                record(source, null, ::refreshNotes)
             }, weighted())
             addView(context.action("保存笔记", true, R.drawable.ic_check) {
-                val text = editor.text.toString().trim()
-                if (text.isBlank()) session.message("请输入笔记内容")
-                else record(source, text) { if (active.isActive) notes(source) }
+                val draft = editor.text.toString()
+                if (draft.isBlank()) session.message("请输入笔记内容")
+                else record(source, draft.trim()) {
+                    // Saving the image can finish after another edit or a change of pane.
+                    if (drafts[key] == draft) drafts.remove(key)
+                    refreshNotes()
+                }
             }, weighted().apply { marginStart = context.dp(10) })
         })
         if (state.notes.isEmpty()) {
-            addView(context.label("摘录会连同原图和页码一起保存，\n可导出为 Markdown。", 14, Ink.muted).apply {
-                gravity = Gravity.CENTER
-                setLineSpacing(context.dp(5).toFloat(), 1f)
-            }, listParams())
+            addView(hint("摘录会连同原图和页码一起保存，\n可导出为 Markdown。"), listParams())
             return
         }
-        addView(entries(active, state.notes.asReversed()), listParams())
-        item(context.action("导出 Markdown · ${state.notes.size} 条", icon = R.drawable.ic_export) { export(state.notes) })
+        val notes = state.notes.asReversed()
+        val sources = notes.map { note -> note.pin?.let { SourcePage(it) } ?: SourcePage(note.page) }
+        addView(entries(active, sources, notes), listParams())
+        item(context.row().apply {
+            addView(context.action("复制纯文字", icon = R.drawable.ic_copy) {
+                export(state.notes, NoteExport.CLIPBOARD)
+            }.apply { describe("复制全部笔记到剪贴板，不含图片") }, weighted())
+            addView(context.action("导出纯文字", icon = R.drawable.ic_export) {
+                export(state.notes, NoteExport.LIGHT)
+            }.apply { describe("导出 Markdown，不含图片") }, weighted().apply { marginStart = context.dp(10) })
+        })
+        item(context.action("导出 Markdown · ${state.notes.size} 条", icon = R.drawable.ic_export) {
+            export(state.notes, NoteExport.FULL)
+        }.apply { describe("导出 Markdown，内嵌全部原图") }, context.dp(8))
     }
 
-    private fun entries(active: CoroutineScope, notes: List<Note>?, current: Int = -1): ListView {
-        fun source(index: Int): SourcePage {
-            val note = notes?.get(index) ?: return SourcePage(index)
-            return note.pin?.let { SourcePage(it) } ?: SourcePage(note.page)
-        }
+    private fun entries(
+        active: CoroutineScope,
+        sources: List<SourcePage>,
+        notes: List<Note>? = null,
+        current: Int = -1,
+        remove: ((SourcePage) -> Unit)? = null,
+    ): ListView {
         return ListView(context).apply {
             divider = null
             dividerHeight = context.dp(4)
             isVerticalScrollBarEnabled = false
             selector = context.rounded(Glass.fill, 16)
-            isFastScrollEnabled = notes == null && pageCount > 20
+            isFastScrollEnabled = sources.size > 20 && notes == null
             setRecyclerListener { (it as? Entry)?.loading?.cancel() }
             adapter = object : BaseAdapter() {
-                override fun getCount() = notes?.size ?: pageCount
-                override fun getItem(position: Int) = source(position)
+                override fun getCount() = sources.size
+                override fun getItem(position: Int) = sources[position]
                 override fun getItemId(position: Int) = position.toLong()
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                    val row = convertView as? Entry ?: Entry()
-                    row.bind(active, source(position), notes?.get(position)?.text, position == current)
+                    val row = convertView as? Entry ?: Entry(remove)
+                    row.bind(active, sources[position], notes?.get(position)?.text, position == current)
                     return row
                 }
             }
-            setOnItemClickListener { _, _, position, _ -> jump(source(position)) }
+            setOnItemClickListener { _, _, position, _ -> jump(sources[position]) }
         }
     }
 
@@ -363,7 +548,33 @@ internal class StudySidebar(
         }
     }
 
-    private inner class Entry : LinearLayout(context) {
+    private inner class HitRow : LinearLayout(context) {
+        private val place = context.label("", 13, Ink.muted, true)
+        private val snippet = context.label("", 14).apply {
+            maxLines = 4
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(context.dp(4).toFloat(), 1f)
+        }
+
+        init {
+            orientation = VERTICAL
+            val inset = context.dp(12)
+            setPadding(inset, inset, inset, inset)
+            addView(place)
+            item(snippet, context.dp(6))
+        }
+
+        fun bind(hit: SearchHit) {
+            place.text = "第 ${hit.page + 1} 页" + if (hit.count > 1) " · ${hit.count} 处" else ""
+            snippet.text = SpannableString(hit.snippet).apply {
+                val end = hit.match.last + 1
+                setSpan(BackgroundColorSpan(0x40FFFFFF), hit.match.first, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(StyleSpan(Typeface.BOLD), hit.match.first, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+    }
+
+    private inner class Entry(remove: ((SourcePage) -> Unit)?) : LinearLayout(context) {
         private val image = thumbnail()
         private val label = context.label("", 13, Ink.muted, true)
         private val description = context.label("", 14).apply {
@@ -384,6 +595,12 @@ internal class StudySidebar(
                 addView(label)
                 item(description, context.dp(8))
             }, weighted().apply { marginStart = context.dp(14) })
+            if (remove != null) {
+                addView(context.iconAction(R.drawable.ic_trash, "移除书签", 40) { bound?.let(remove) }.apply {
+                    // A focusable child would take the click away from its list row.
+                    isFocusable = false
+                })
+            }
         }
 
         fun bind(active: CoroutineScope, source: SourcePage, note: String?, current: Boolean) {

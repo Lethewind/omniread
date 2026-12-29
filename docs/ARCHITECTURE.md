@@ -13,7 +13,7 @@
 | `app/src/main/java/dev/lethewind/omniread/` | 宿主容器、书架、顶栏、对话框、SAF 文件编排、全局持久化、视觉推理桥接与跨模块接口契约 | `Books.kt`、`Reader.kt`、`ReadingDesk.kt`、`ReadingBar.kt`、`Shelf.kt`、`DeskDialogs.kt`、`Documents.kt`、`ReadingStore.kt`、`VisionBridge.kt`、`DeskStyle.kt`（配色与烟熏玻璃面板）、`Backdrops.kt`（环境光与书封）、`Ornament.kt`（悬浮胶囊与托盘） |
 | `app/src/main/java/dev/lethewind/omniread/library/` | 私有离线书库、SAF 单文件/目录导入、格式与完整性校验、漫画分页解码、PDF 封面与远端书源目录/下载 | `BookLibrary.kt`、`BookStore.kt`、`Documents.kt`、`Pages.kt`、`Catalog.kt`、`RemoteBooks.kt`、`Names.kt` |
 | `app/src/main/java/dev/lethewind/omniread/comic/` | 漫画微弧布局、页码配对、异步解码缓存、原位气泡翻译、亮区气泡检测、本地词典与偏头翻页 | `ComicReader.kt`、`ComicSurface.kt`、`ComicImages.kt`、`ComicLayout.kt`、`PagePainter.kt`、`Bubbles.kt`、`Translation.kt`、`HeadTurn.kt` |
-| `app/src/main/java/dev/lethewind/omniread/study/` | PDF 锁控渲染、视口与 512×512 分块调度、纸色滤镜、框选撕页、侧栏目录/伴读/笔记与 Markdown 导出 | `StudyReader.kt`、`StudyPageView.kt`、`StudySidebar.kt`、`StudyDocument.kt`、`PageGeometry.kt`、`StudyNotes.kt`、`Companion.kt` |
+| `app/src/main/java/dev/lethewind/omniread/study/` | PDF 锁控渲染、视口与 512×512 分块调度、纸色滤镜、框选撕页、侧栏目录/伴读/笔记与 Markdown 导出 | `StudyReader.kt`、`StudyPageView.kt`、`StudySidebar.kt`、`StudyDocument.kt`、`PageGeometry.kt`、`TextLayout.kt`（分栏与框选取字）、`StudySearch.kt`、`StudyNotes.kt`、`Companion.kt` |
 | `app/src/main/java/dev/lethewind/omniread/panels/` | 对照卡集合调度、卡片渲染、视口内可拖拽悬浮卡与多窗口绑定/超时降级状态机 | `PanelSet.kt`、`PinCard.kt`、`FloatingPanels.kt`、`WindowPanels.kt` |
 | `app/src/spatial/java/dev/lethewind/omniread/` | PICO Spatial 入口与独立空间子窗口容器注册 | `MainActivity.kt`、`panels/PinPanels.kt` |
 | `app/src/compat3d/java/dev/lethewind/omniread/` | 常规 Android 入口与视口内悬浮对照卡适配 | `MainActivity.kt`、`panels/PinPanels.kt` |
@@ -27,7 +27,7 @@
 
 2. **阅读器与宿主会话契约（`Reader.kt`）**
    - `Reader(context) : FrameLayout, Closeable`：统一对外暴露 `goTo(page)`、`handleKey(event)`、`onBack()` 与 `close()`，供 `ReadingDesk` 屏蔽漫画与 PDF 阅读器差异。
-   - `ReaderSession`：宿主向阅读器注入的唯一通信边界，包含 `book`、`progress`、`directory`（该书专属研读目录）、`scope`、`ai`、`panels`，以及全部限定在主线程触发的回调：`report(page, total, comic)`、`updateStudy(pins, notes)`、`updateCaptions(captions)`、`toggleChrome()`、`message(text)`、`export(name, markdown)`。
+   - `ReaderSession`：宿主向阅读器注入的唯一通信边界，包含 `book`、`progress`、`directory`（该书专属研读目录）、`scope`、`ai`、`panels`，以及全部限定在主线程触发的回调：`report(page, total, comic)`、`updateStudy(pins, notes)`、`toggleBookmark(page)`、`updateCaptions(captions)`、`toggleChrome()`、`message(text)`、`export(name, markdown)`。
    - `Inference`：暴露当前 `engine`（`OFFLINE` / `OPENAI` / `HOMEWIN`）与 `suspend fun ask(prompt, image): String?`。约定不可用或离线时返回 `null`，由各阅读器按领域自行回退本地逻辑。
    - `Panels : Closeable`：约定平台变体拥有悬浮视图/独立窗口的生命周期，阅读器拥有 `Pin` 数据集合；每次 `show(directory, pins, jump, dismiss, select)` 传入完整当前快照。
 
@@ -134,7 +134,7 @@ flowchart LR
 ```
 
 - **缩放与高清分块**：`StudyPageView` 先加载长边 `1120 px` 全页预览图，随后按 `Viewport.visibleTiles()`（将缩放分辨率向上取整到 `1/8` 步进以复用微小捏合缓存）经 40 ms 防抖后在 IO 线程逐块渲染 `512×512` 位图；纸色主题（原色/暖纸/护眼深色）仅作为绘制阶段的 `ColorMatrixColorFilter`，不影响底层原始位图与摘图保存。
-- **伴读文本来源与回退**。`StudyDocument` 读取内置样本清单或导入时的按页索引。API 35 起支持 `PdfRenderer.Page.textContents` 和带边界校验的选区文字，S 扩展 13 起可用 `PdfRendererPreV` 建立整页索引。`readingContext` 按页切段并使用 BM25 选取正文。局部框选只提供选区内的内容。引用跳转校验材料页码，无法联网时回退到本地摘录、笔记和图像分布摘要。
+- **伴读文本来源与回退**。`StudyDocument` 读取内置样本清单或导入时的按页索引。API 35 起支持 `PdfRenderer.Page.textContents` 和选区文字。选区由 `TextLayout` 按行判定，阈值集中在 `SelectionRules`。平台只给整页文字时，先选中全部字符取得每行边界，再逐行读取。S 扩展 13 起可用 `PdfRendererPreV` 建立整页索引。`readingContext` 按页切段并使用 BM25 选取正文。局部框选只提供选区内的内容。引用跳转校验材料页码，无法联网时回退到本地摘录、笔记和图像分布摘要。
 
 ### 3.4 状态持久化流
 
@@ -208,7 +208,7 @@ flowchart LR
 - **契约与边界**：`contracts/ProgressJsonContractTest.kt`（JSON 字段名、默认值、前向/后向兼容）、`contracts/RegionBoundaryTest.kt`（归一化边界校验）、`tools/check-boundaries.py`（隐私与双变体源码/APK 字符串池门禁）。
 - **书库、存储与网络**：`library/BookLibraryTest.kt`、`library/CatalogTest.kt`、`library/DocumentsTest.kt`、`library/RemoteBooksTest.kt`、`ReadingStoreTest.kt`、`DocumentsTest.kt`、`BridgeTest.kt`。
 - **漫画引擎**：`comic/LayoutAndTiltTest.kt`（封面/跨页/条漫/微弧逆向命中/姿态与冷却状态机）、`comic/PagePaintingTest.kt`（网格变形与贴字）、`comic/ComicReaderTest.kt`（端到端交互、并发翻页、异步关闭与传感器生命周期）。
-- **研读引擎**：`study/PageGeometryTest.kt`、`study/StudyNotesTest.kt`、`study/CompanionTest.kt`、`study/StudyReaderTest.kt`。
+- **研读引擎**：`study/PageGeometryTest.kt`、`study/TextLayoutTest.kt`、`study/StudySearchTest.kt`、`study/StudyNotesTest.kt`、`study/CompanionTest.kt`、`study/StudyReaderTest.kt`。
 - **面板与变体启动**：`panels/PanelSetTest.kt`、`panels/PinPanelsTest.kt`、`panels/WindowPanelsTest.kt`、`testCompat3d/.../CompatLauncherTest.kt`（验证 `compat3d` 在 API 32 无空间运行时下直接启动 `MainActivity` 并加载 `ReadingDesk`）。
 
 ### 6.2 视觉测试机制与明确边界

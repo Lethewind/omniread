@@ -94,6 +94,7 @@ class ComicReaderTest {
         override fun toggleChrome() { chrome++ }
         override fun message(text: String) { messages += text }
         override fun updateStudy(pins: List<Pin>, notes: List<Note>) = error("unexpected study")
+        override fun toggleBookmark(page: Int) = error("unexpected bookmark")
         override fun updateCaptions(captions: List<Caption>) {
             progress = progress.copy(captions = captions)
         }

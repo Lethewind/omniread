@@ -96,6 +96,8 @@ internal class StudyPageView(
     private var startX = 0f
     private var startY = 0f
     private var pinching = false
+    private var previousAllowed = true
+    private var nextAllowed = true
     var page = 0
         private set
     var region: Region? = null
@@ -109,10 +111,20 @@ internal class StudyPageView(
             update(view?.zoomBy(detector.scaleFactor, detector.focusX, detector.focusY))
             return true
         }
+
+        override fun onScaleEnd(detector: ScaleGestureDetector) {
+            // A pinch rarely lands on exactly 100%, and a sheet that is barely larger would only wobble.
+            if ((view?.zoom ?: 1f) < 1.05f) resetZoom()
+        }
     }).apply { isQuickScaleEnabled = false }
 
     private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent) = true
+        override fun onDown(e: MotionEvent): Boolean {
+            // Panning towards an edge is not yet a wish to leave the page. The next swipe is.
+            previousAllowed = view?.leftEdge == true
+            nextAllowed = view?.rightEdge == true
+            return true
+        }
 
         override fun onSingleTapConfirmed(e: MotionEvent) = performClick()
 
@@ -128,9 +140,12 @@ internal class StudyPageView(
         }
 
         override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
-            if (pinching || view?.zoom != 1f || e1 == null) return false
+            val zoom = view?.zoom ?: return false
+            if (pinching || e1 == null) return false
             val dx = e2.x - e1.x
-            if (abs(dx) < context.dp(48) || abs(dx) <= abs(e2.y - e1.y)) return false
+            val steep = abs(e2.y - e1.y) * if (zoom > 1f) 2 else 1
+            if (abs(dx) < context.dp(48) || abs(dx) <= steep) return false
+            if (!(if (dx < 0f) nextAllowed else previousAllowed)) return false
             turn(if (dx < 0f) 1 else -1)
             return true
         }
