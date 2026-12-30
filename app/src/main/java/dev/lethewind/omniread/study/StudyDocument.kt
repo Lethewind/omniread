@@ -18,10 +18,16 @@ import dev.lethewind.omniread.Book
 import dev.lethewind.omniread.Pin
 import dev.lethewind.omniread.Region
 import dev.lethewind.omniread.library.BookIndex
+import dev.lethewind.omniread.omnipack.Citation
+import dev.lethewind.omniread.omnipack.Heading
+import dev.lethewind.omniread.omnipack.PackStore
+import dev.lethewind.omniread.omnipack.PackText
+import dev.lethewind.omniread.omnipack.Sidecars
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -35,13 +41,26 @@ internal class StudyDocument(
     private val directory: File,
     private val assets: AssetManager,
     private val rules: SelectionRules = SelectionRules(),
+    /** Off: a book that came in a pack reads as the plain PDF it contains. */
+    private val usePack: Boolean = true,
 ) {
+    private var pack = Sidecars()
+    val layout get() = pack.layout
+    val brief get() = pack.brief
+    val outline: List<Heading> by lazy { layout?.let(PackText::outline).orEmpty() }
+    fun cite(ref: dev.lethewind.omniread.omnipack.OmniPack.Ref): Citation = PackText.citation(layout, ref)
+
     // Older renderers allow only one open page. Close waits for the same lock on IO.
     private val lock = Mutex()
     private var renderer: PdfRenderer? = null
     private var samples = emptyList<PageText>()
     private var indexed = emptyList<String>()
     private val articles = LruCache<Int, PageText>(80)
+
+    val bitmaps = PageBitmaps()
+    private val sizes = ConcurrentHashMap<Int, PageSize>()
+    @Volatile var pageCount = 0
+        private set
 
     suspend fun open(): Int = withContext(Dispatchers.IO) {
         lock.withLock {
@@ -54,6 +73,9 @@ internal class StudyDocument(
             }
             renderer = pdf
             if (!book.sample) indexed = BookIndex.pages(book)
+            if (!book.sample && usePack) {
+                pack = PackStore.load(checkNotNull(book.file.parentFile), book.id)
+            }
             if (book.sample) {
                 samples = try {
                     assets.open("samples/paper.json").bufferedReader().use { parseSample(it.readText()) }
@@ -61,7 +83,7 @@ internal class StudyDocument(
                     emptyList()
                 }
             }
-            pdf.pageCount
+            pdf.pageCount.also { pageCount = it }
         }
     }
 
@@ -71,6 +93,7 @@ internal class StudyDocument(
             renderer = null
             indexed = emptyList()
             articles.evictAll()
+            bitmaps.clear()
         }
     }
 
@@ -83,9 +106,44 @@ internal class StudyDocument(
 
     private val PdfRenderer.Page.size get() = PageSize(width, height)
 
-    suspend fun size(index: Int) = read(index) { it.size }
+    /** The size of a page that has been opened before. */
+    fun knownSize(index: Int): PageSize? = sizes[index]
 
-    suspend fun tile(index: Int, tile: Raster) = read(index) { render(it, tile) }
+    suspend fun size(index: Int): PageSize = sizes[index] ?: read(index) { page -> page.size.also { sizes[index] = it } }
+
+    // A cancelled render still finishes. Storing it under the lock lets the next request use it.
+    suspend fun preview(index: Int): Bitmap = bitmaps.preview(index) ?: read(index) { page ->
+        bitmaps.preview(index) ?: render(page, page.size.crop(wholePage, PREVIEW_EDGE)).also {
+            sizes[index] = page.size
+            bitmaps.putPreview(index, it)
+        }
+    }
+
+    suspend fun tile(index: Int, tile: Raster): Bitmap = bitmaps.tile(index, tile) ?: read(index) { page ->
+        bitmaps.tile(index, tile) ?: render(page, tile).also { bitmaps.putTile(index, tile, it) }
+    }
+
+    /** Where [query] is printed on a page. Empty when neither the layout nor the platform can tell. */
+    suspend fun locate(index: Int, query: String): List<Region> {
+        layout?.pages?.getOrNull(index)?.let { page ->
+            val found = withContext(Dispatchers.Default) {
+                PackText.places(page).firstNotNullOfOrNull { matchedRegions(query, it).ifEmpty { null } }
+            }
+            if (found != null) return found
+        }
+        return if (Build.VERSION.SDK_INT >= 35) read(index) { search(it, query) } else emptyList()
+    }
+
+    @RequiresApi(35)
+    private fun search(page: PdfRenderer.Page, query: String): List<Region> {
+        val lines = page.textContents.flatMap(::lines).mapNotNull { line ->
+            line.text?.let { text -> page.size.region(line.box)?.let { text to it } }
+        }
+        matchedRegions(query, lines).ifEmpty { null }?.let { return it }
+        // Without a box per line, the platform search still knows where the words are.
+        return page.searchText(query.trim().replace(Regex("\\s+"), " ")).flatMap { it.bounds }
+            .mapNotNull { page.size.region(PageBox(it.left, it.top, it.right, it.bottom)) }.distinct().take(24)
+    }
 
     private fun render(page: PdfRenderer.Page, raster: Raster): Bitmap {
         val bitmap = Bitmap.createBitmap(raster.width, raster.height, Bitmap.Config.ARGB_8888)
@@ -151,11 +209,17 @@ internal class StudyDocument(
         }
     }
 
-    val hasTextSource get() = samples.isNotEmpty() || indexed.isNotEmpty() || Build.VERSION.SDK_INT >= 35
+    val hasTextSource get() = layout != null || samples.isNotEmpty() || indexed.isNotEmpty() || Build.VERSION.SDK_INT >= 35
 
     suspend fun text(source: SourcePage): PageText {
         val index = source.page
         val whole = source.region == wholePage
+        layout?.pages?.getOrNull(index)?.let { page ->
+            PackText.read(page, source.region)?.let { body ->
+                val title = PackText.title(page).takeIf { whole } ?: body.lineSequence().first().trim().take(48)
+                return PageText(title, body)
+            }
+        }
         val sample = samples.getOrNull(index)
         if (whole) {
             if (sample != null && sample.text.isNotBlank()) return sample
@@ -218,5 +282,9 @@ internal class StudyDocument(
         return found.filter { run ->
             run.bounds.isNotEmpty() && run.bounds.all { line.contains(it.centerX(), it.centerY()) && it.width() <= line.width() }
         }.joinToString(" ") { it.text.trim() }.ifBlank { null }
+    }
+
+    private companion object {
+        const val PREVIEW_EDGE = 1120
     }
 }

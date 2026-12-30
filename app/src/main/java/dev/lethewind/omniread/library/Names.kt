@@ -27,7 +27,7 @@ internal val naturalOrder = Comparator<String> { left, right ->
 }
 
 private val imageTypes = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif")
-private val bookTypes = setOf("cbz", "zip", "pdf") + imageTypes
+private val bookTypes = setOf("cbz", "zip", "pdf", "omnipack") + imageTypes
 private val archiveMimes = setOf(
     "application/pdf", "application/zip", "application/x-zip-compressed",
     "application/vnd.comicbook+zip", "application/x-cbz", "application/cbz",
@@ -36,6 +36,8 @@ private val archiveMimes = setOf(
 internal fun String.isImageName() = substringAfterLast('.', "").lowercase() in imageTypes
 
 internal fun String.isBookName() = substringAfterLast('.', "").lowercase() in bookTypes
+
+internal fun String.isPackName() = endsWith(".omnipack", ignoreCase = true)
 
 internal fun String.isImageMime() = startsWith("image/") && substringAfter('/') in imageTypes
 

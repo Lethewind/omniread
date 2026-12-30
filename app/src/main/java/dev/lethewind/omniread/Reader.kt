@@ -1,5 +1,6 @@
 package dev.lethewind.omniread
 
+import android.net.Uri
 import android.content.Context
 import android.graphics.Bitmap
 import android.view.KeyEvent
@@ -21,8 +22,12 @@ data class Region(val left: Float, val top: Float, val right: Float, val bottom:
 @Serializable
 data class Pin(val id: String, val page: Int, val region: Region, val image: String, val leftSide: Boolean)
 
+/** The archive id an imported note came with, and when that archive was written. */
 @Serializable
-data class Note(val page: Int, val text: String, val pin: Pin? = null)
+data class NoteOrigin(val id: String, val at: Long = 0)
+
+@Serializable
+data class Note(val page: Int, val text: String, val pin: Pin? = null, val origin: NoteOrigin? = null)
 
 @Serializable
 data class Caption(
@@ -73,6 +78,9 @@ interface ReaderSession {
     val scope: CoroutineScope
     val ai: Inference
     val panels: Panels
+    /** Optional native balloon repair for comics, off unless the reader turns it on. */
+    val spatialCore: Boolean get() = false
+    fun setSpatialCore(on: Boolean) {}
     fun report(page: Int, total: Int, comic: ComicView? = null)
     fun updateStudy(pins: List<Pin>, notes: List<Note>)
     /** Every change is followed by [Reader.bookmarksChanged]. */
@@ -80,8 +88,12 @@ interface ReaderSession {
     fun updateCaptions(captions: List<Caption>)
     fun toggleChrome()
     fun message(text: String)
+    /** The document failed to open. The host finds out whether the stored copy is broken. */
+    fun unreadable() {}
     /** Write a Markdown file to a location selected by the user. */
     fun export(name: String, markdown: String)
+    fun exportNotesArchive(name: String, archive: File) = message("当前无法导出批注包")
+    fun pickNotesArchive(picked: (Uri) -> Unit) = message("当前无法导入批注包")
 }
 
 abstract class Reader(context: Context) : FrameLayout(context), Closeable {

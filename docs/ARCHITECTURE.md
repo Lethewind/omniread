@@ -95,7 +95,7 @@ flowchart LR
 
 - 首次列出书库时，若私有目录中尚无 `sample-comic-2` / `sample-paper`，自动从 APK assets 拷贝落盘。
 - 两个入口 Activity 通过 `BookIntents` 接收首次和后续打开请求。书架就绪后依次校验 URI、复制和打开，内容校验通过才切换阅读器。
-- `BookIndex` 在发布前生成封面、页数及按页文本或漫画文件名索引。升级时扫描并补建旧书索引。删除操作校验书库 ID 和实际副本路径后先移出可见书架，再清理阅读记录和每书缓存。
+- `BookIndex` 在发布前生成封面、页数及按页文本或漫画文件名索引。升级时扫描并补建旧书索引。列出书架时只检查文件是否存在和文件头，打开失败后由 `BookStore.inspect` 用内容 SHA-256 判定是否损坏；损坏的副本保留在书架上，重新导入同一文件时原位替换。删除操作校验书库 ID 和实际副本路径后先移出可见书架，再清理阅读记录和每书缓存。
 - 目录导入（`DocumentTree`）将同目录下的支持图片按 `naturalOrder` 排序打包为无压缩 CBZ（文件名为 5 位零填充序号，屏蔽不同存储提供方枚举顺序与重名干扰），并递归导入子目录内的 PDF/CBZ/ZIP。
 - 所有导入与下载均先在 `.import-*` 临时目录写入并做头魔数校验、ZIP 全页 CRC32 与尺寸校验（或非内置 PDF 首页打开校验），再持 `publicationLock` 原子重命名发布，异常时回滚本次新建目录。
 
@@ -133,8 +133,19 @@ flowchart LR
     SB -- "markdown() 内联 Base64 PNG" --> DOC["Documents (SAF CreateDocument)"]
 ```
 
-- **缩放与高清分块**：`StudyPageView` 先加载长边 `1120 px` 全页预览图，随后按 `Viewport.visibleTiles()`（将缩放分辨率向上取整到 `1/8` 步进以复用微小捏合缓存）经 40 ms 防抖后在 IO 线程逐块渲染 `512×512` 位图；纸色主题（原色/暖纸/护眼深色）仅作为绘制阶段的 `ColorMatrixColorFilter`，不影响底层原始位图与摘图保存。
+- **缩放与高清分块**：`StudyPageView` 先加载长边 `1120 px` 全页预览图，随后按 `Viewport.visibleTiles()`（将缩放分辨率向上取整到 `1/8` 步进以复用微小捏合缓存）经 40 ms 防抖后在 IO 线程逐块渲染 `512×512` 位图；当前页全部清晰后再按翻页方向依次预渲染前后各一页，翻页或缩放会取消尚未开始的任务；纸色主题（原色/暖纸/护眼深色）仅作为绘制阶段的 `ColorMatrixColorFilter`，不影响底层原始位图与摘图保存。
+- **跳转高亮**：`StudyReader.show` 对简报引用等带选区的跳转标出目标区域，对检索结果由 `StudyDocument.locate` 按行定位（先查版面结构，再查平台文字）。`StudyPageView.spots` 使用归一化页面坐标，与选区状态分离，每帧按当前 `Viewport` 换算，强度由 `Spotlight` 计算，2.2 秒后清除。
 - **伴读文本来源与回退**。`StudyDocument` 读取内置样本清单或导入时的按页索引。API 35 起支持 `PdfRenderer.Page.textContents` 和选区文字。选区由 `TextLayout` 按行判定，阈值集中在 `SelectionRules`。平台只给整页文字时，先选中全部字符取得每行边界，再逐行读取。S 扩展 13 起可用 `PdfRendererPreV` 建立整页索引。`readingContext` 按页切段并使用 BM25 选取正文。局部框选只提供选区内的内容。引用跳转校验材料页码，无法联网时回退到本地摘录、笔记和图像分布摘要。
+
+### 3.4.0 OmniPack 导入与读取
+
+代码在 `omnipack/`。`OmniPackContract.kt` 与 PicoDrop 共用，不在本仓库单独修改。
+
+- 导入在 `BookStore.Batch.add` 中按内容识别：容器先复制到暂存目录并核对发送方声明的 SHA-256，PDF 流式写成 `book.pdf`，书籍 id 为 PDF 的哈希。任何拒收都随暂存目录一起清除。
+- 通过校验的 `layout-ast.json`、`memory-brief.json` 存在书籍目录下的 `omnipack-<uuid>/`，由 `omnipack.current` 指针原子切换（`PackStore`）。读取时再次校验。
+- `PackText` 从版面结构得到页面文字、框选（面积覆盖至少 65%，并限定主栏）、大纲与引用位置；没有结果时回退到原有提取。
+- `NotesArchive` 读写 `.omninotes.zip`（`omnipaper.omninotes.v1`）。`NotesMerge.plan` 决定导入结果：先比位置（坐标取千分位）和文字，再比批注 id 与导出时间。导入的批注在 `Note.origin` 中记录 id 和时间，再次导出沿用原 id。导出时间缺失而内容冲突时两条都保留。
+- 开关保存在 `reading.json` 的 `omniPack` 字段，缺省为开。
 
 ### 3.4 状态持久化流
 
@@ -160,10 +171,10 @@ flowchart LR
 | 组件 | 缓存结构与上限 | 解码 / 失效策略 |
 | --- | --- | --- |
 | `Shelf.covers` | `LruCache<String, Bitmap>` 20 MiB | 封面解码最大边 `800 px` |
-| `ComicImages.bitmaps` | `LruCache<Edition, Bitmap>` 64 MiB | 整页解码长边上限 `2560 px`。条漫高度超过 2560 px 且大于两倍宽度时，通过 `BitmapRegionDecoder` 以半页宽为步长对齐可见行区间，单段最多约 4 百万像素。译文和触控坐标均锚定原页。按 `(page, bend, patches, vertical, band)` 缓存成品图，叠加译文复用已弯曲原图；关闭阅读器时 `evictAll()` |
+| `ComicImages.bitmaps` | `LruCache<Edition, Bitmap>` 64 MiB | 整页解码长边上限 `2560 px`。条漫高度超过 2560 px 且大于两倍宽度时，通过 `BitmapRegionDecoder` 以半页宽为步长对齐可见行区间，单段最多约 4 百万像素。译文和触控坐标均锚定原页。按 `(page, bend, patches, vertical, band)` 缓存成品图，叠加译文复用已弯曲原图。开启精修后翻页先用原有效果，`warm` 在页锁之外绘制精修版并预热下一页；关闭阅读器时 `evictAll()` |
 | `ComicImages.detections` | `LruCache<Edition, List<Region>>` 24 页或分段 | 亮区气泡检测先缩至长边 `≤ 720 px` 执行 BFS 连通域扫描 |
 | `ComicTranslator.cache` | `LruCache<Request, Speech>` 160 条 | 按 `(Bubble, Engine, revision)` 缓存译文 |
-| `StudyPageView.tiles` | `LruCache<Raster, Bitmap>` 48 MiB | 分块尺寸 `512×512`，最大缩放 `16x`；翻页立即 `evictAll()` |
+| `PageBitmaps`（`StudyDocument.bitmaps`） | 全页预览 16 MiB，高清分块 48 MiB，均为 LRU | 分块尺寸 `512×512`，最大缩放 `16x`。只保留当前页的当前倍率与适合页面倍率，以及相邻页的适合页面倍率；关闭文档时清空 |
 | `StudyDocument.articles` | `LruCache<Int, PageText>` 80 页 | 缓存整页提取文本；关闭文档时 `evictAll()` |
 | `PinCard.readPreview` | 无全局缓存，随视图生命周期 | 读取前校验 `canonicalFile` 位于书目录内（防路径穿越），采样至最大边 `1536 px`，视图脱离窗口即清空 drawable |
 

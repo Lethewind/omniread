@@ -9,8 +9,11 @@ import androidx.core.content.IntentCompat
 import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import dev.lethewind.omniread.omnipack.OmniPack
 import java.io.File
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withContext
 
 /** Wait for both the spatial window and the private library, including on a cold launch. */
 internal class BookIntents : ViewModel() {
@@ -33,7 +36,7 @@ internal fun ComponentActivity.receiveBooks(state: Bundle?) {
     if (state == null) intent?.let(inbox::receive)
 }
 
-private val extensions = setOf("pdf", "cbz", "zip")
+private val extensions = setOf("pdf", "cbz", "zip", "omnipack")
 
 /** Resolve only documents. No nested intents, arbitrary schemes or app-private file paths. */
 internal fun Context.bookUri(intent: Intent): Uri? = try {
@@ -71,4 +74,10 @@ internal fun Context.bookUri(intent: Intent): Uri? = try {
     }
 } catch (_: Exception) {
     null
+}
+
+/** The whole external path: resolve the document, then hold it to the hash the sender declared. */
+internal suspend fun Library.importIntent(context: Context, intent: Intent, notice: (String) -> Unit): Book {
+    val uri = withContext(Dispatchers.IO) { context.bookUri(intent) }
+    return importFile(requireNotNull(uri), true, intent.getStringExtra(OmniPack.EXTRA_SHA256), notice)
 }

@@ -28,6 +28,9 @@ internal object PagePainter {
         patches: List<Patch>,
         vertical: Boolean,
         curvedOriginal: Bitmap? = null,
+        spatial: Boolean = false,
+        /** Throws to abandon the page between two balloons. */
+        proceed: () -> Unit = {},
     ): Bitmap {
         val width = source.width
         val height = source.height
@@ -57,8 +60,9 @@ internal object PagePainter {
         }
         if (curvedOriginal == null) draw(source, full)
         for (patch in patches) {
+            proceed()
             val box = patch.bubble.box
-            val bitmap = lettering(source, box, patch.speech.zh, vertical)
+            val bitmap = lettering(source, box, patch.speech.zh, vertical, spatial)
             draw(bitmap, box)
             bitmap.recycle()
         }
@@ -97,7 +101,25 @@ internal object PagePainter {
         return Color.rgb(red, green, blue)
     }
 
-    private class Cleaned(val image: Bitmap, val oval: Boolean)
+    internal class Cleaned(
+        val image: Bitmap,
+        val oval: Boolean,
+        val native: Boolean = false,
+        /** The cleaned area runs along the edge of its box instead of ending at an outline. */
+        val spills: Boolean = false,
+    )
+
+    /** Darker paper makes the kernel paint over balloon outlines. */
+    private const val NATIVE_PAPER = 115
+
+    /** The balloon without its lettering, or null when the box needs an opaque slip. */
+    internal fun lift(source: Bitmap, box: Region, paper: Int, spatial: Boolean): Cleaned? {
+        val native = if (spatial && luminance(paper) >= NATIVE_PAPER) SpatialCore.clean(source, box.pixels(source)) else null
+        if (native != null && !native.spills) return native
+        val legacy = clean(source, box, paper)
+        // An area without an outline is only repaired if the Kotlin cleaner agrees it is a balloon.
+        return if (native != null && legacy != null) native else legacy
+    }
 
     /**
      * Lifts enclosed ink off the balloon and leaves its outline and paper grain alone.
@@ -221,12 +243,12 @@ internal object PagePainter {
         return image
     }
 
-    private fun lettering(source: Bitmap, box: Region, text: String, vertical: Boolean): Bitmap {
+    private fun lettering(source: Bitmap, box: Region, text: String, vertical: Boolean, spatial: Boolean): Bitmap {
         val rect = box.pixels(source)
         val w = rect.width().coerceAtLeast(1)
         val h = rect.height().coerceAtLeast(1)
         val paper = paper(source, box)
-        val cleaned = clean(source, box, paper)
+        val cleaned = lift(source, box, paper, spatial)
         val image = cleaned?.image ?: slip(w, h, paper)
         val canvas = Canvas(image)
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { typeface = Typeface.DEFAULT_BOLD }

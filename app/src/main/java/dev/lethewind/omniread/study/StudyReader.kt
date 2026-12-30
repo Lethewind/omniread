@@ -3,6 +3,7 @@ package dev.lethewind.omniread.study
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.KeyEvent
@@ -18,6 +19,16 @@ import dev.lethewind.omniread.Ornament
 import dev.lethewind.omniread.Pin
 import dev.lethewind.omniread.R
 import dev.lethewind.omniread.Reader
+import dev.lethewind.omniread.ReadingStore
+import dev.lethewind.omniread.library.copyChecked
+import dev.lethewind.omniread.omnipack.ArchivedNote
+import dev.lethewind.omniread.omnipack.NotesArchive
+import dev.lethewind.omniread.omnipack.NotesHeader
+import dev.lethewind.omniread.omnipack.NotesMerge
+import dev.lethewind.omniread.omnipack.PackText
+import dev.lethewind.omniread.omnipack.archiveId
+import dev.lethewind.omniread.omnipack.contentId
+import dev.lethewind.omniread.omnipack.NotesRefused
 import dev.lethewind.omniread.ReaderSession
 import dev.lethewind.omniread.command
 import dev.lethewind.omniread.describe
@@ -32,12 +43,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.util.UUID
 
 class StudyReader(
     context: Context,
@@ -45,7 +61,8 @@ class StudyReader(
     overlay: FrameLayout = FrameLayout(context),
 ) : Reader(context) {
     private val scope = CoroutineScope(session.scope.coroutineContext + SupervisorJob(session.scope.coroutineContext[Job]))
-    private val document = StudyDocument(session.book, session.directory, context.assets)
+    private val document = StudyDocument(session.book, session.directory, context.assets,
+        usePack = ReadingStore.shared(context).omniPack)
     private var count = 0
     private var requested = session.progress.page
     private lateinit var state: StudyNotes
@@ -105,6 +122,7 @@ class StudyReader(
                 showError("文档受密码保护或无法访问")
             } catch (_: Exception) {
                 showError("无法打开此 PDF，请检查文件是否完整")
+                session.unreadable()
             } finally {
                 document.close()
             }
@@ -144,6 +162,7 @@ class StudyReader(
         state = StudyNotes(session.progress, total)
         sidebar = StudySidebar(
             context, scope, session, document, state, total, { page.page }, ::jump, ::visit, ::record, ::exportNotes,
+            ::exportArchive, { session.pickNotesArchive(::importArchive) },
         ) {
             updateTools()
             if (!sidebar.isVisible) focusPage()
@@ -204,6 +223,7 @@ class StudyReader(
         tool(R.drawable.ic_contents, "目录") { sidebar.contents(page.page) }
         tool(R.drawable.ic_search, "检索") { sidebar.search() }
         tool(R.drawable.ic_marks, "书签") { sidebar.bookmarks() }
+        if (document.brief != null) tool(R.drawable.ic_quote, "简报") { sidebar.briefing() }
         divide()
         tool(R.drawable.ic_back, "上页") { turn(-1) }
         tool(R.drawable.ic_forward, "下页") { turn(1) }
@@ -262,19 +282,24 @@ class StudyReader(
         if (count > 0 && scope.isActive) jump(SourcePage(page.coerceIn(0, count - 1)))
     }
 
-    private fun jump(source: SourcePage) {
+    private fun jump(source: SourcePage) = jump(source, null)
+
+    private fun jump(source: SourcePage, query: String?) {
         if (!scope.isActive || source.page !in 0 until count) return
         sidebar.collapse()
-        show(source)
+        show(source, query)
     }
 
-    private fun visit(source: SourcePage) {
-        if (width < context.dp(960)) return jump(source)
-        if (scope.isActive && source.page in 0 until count) show(source)
+    private fun visit(source: SourcePage, query: String) {
+        if (width < context.dp(960)) return jump(source, query)
+        if (scope.isActive && source.page in 0 until count) show(source, query)
     }
 
-    private fun show(source: SourcePage) {
+    /** Marks the words of [query], or else the region the jump was about. A plain page turn marks nothing. */
+    private fun show(source: SourcePage, query: String?) {
         page.show(source)
+        if (query != null) page.spotlight { document.locate(source.page, query) }
+        else if (source.region != wholePage) page.spotlight { listOf(source.region) }
         session.report(source.page, count)
     }
 
@@ -349,8 +374,19 @@ class StudyReader(
         saved()
     }
 
-    private fun copyNotes(notes: List<Note>) {
-        val text = lightMarkdown(session.book.title, notes)
+    private suspend fun compose(notes: List<Note>, pictures: Boolean): String {
+        val sha = paperSha256()
+        return withContext(Dispatchers.IO) {
+            val entries = notes.map { note ->
+                val region = note.pin?.region ?: wholePage
+                val order = document.layout?.pages?.getOrNull(note.page)?.let { PackText.order(it, region) }
+                noteEntry(note, document.text(SourcePage(note.page, region)).text, order ?: 0)
+            }
+            markdown(session.book.title, entries, document.outline, sha, if (pictures) document::imageBytes else null)
+        }
+    }
+
+    private fun copyNotes(notes: List<Note>, text: String) {
         try {
             val clipboard = checkNotNull(context.getSystemService(ClipboardManager::class.java))
             clipboard.setPrimaryClip(ClipData.newPlainText("研读笔记", text))
@@ -362,17 +398,17 @@ class StudyReader(
     }
 
     private fun exportNotes(notes: List<Note>, mode: NoteExport) {
-        if (mode == NoteExport.CLIPBOARD) return copyNotes(notes)
         if (exporting) return
-        val title = session.book.title
         exporting = true
         scope.launch {
             try {
-                val result = withContext(Dispatchers.IO) {
-                    if (mode == NoteExport.LIGHT) lightMarkdown(title, notes) else markdown(title, notes, document::imageBytes)
+                val result = compose(notes, pictures = mode == NoteExport.FULL)
+                val name = session.book.title.replace(Regex("""[\\/:*?"<>|]"""), "_").take(100)
+                when (mode) {
+                    NoteExport.CLIPBOARD -> copyNotes(notes, result)
+                    NoteExport.LIGHT -> session.export("$name-研读笔记-纯文字.md", result)
+                    NoteExport.FULL -> session.export("$name-研读笔记.md", result)
                 }
-                val name = title.replace(Regex("""[\\/:*?"<>|]"""), "_").take(100)
-                session.export(if (mode == NoteExport.LIGHT) "$name-研读笔记-纯文字.md" else "$name-研读笔记.md", result)
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
@@ -380,6 +416,121 @@ class StudyReader(
             } finally {
                 exporting = false
             }
+        }
+    }
+
+    private fun exportArchive() {
+        if (exporting) return
+        val notes = state.notes
+        if (notes.isEmpty()) return session.message("还没有可导出的批注")
+        exporting = true
+        scope.launch {
+            try {
+                val name = session.book.title.replace(Regex("""[\\/:*?"<>|]"""), "_").take(100)
+                val archive = File(context.cacheDir, "notes-export" + NotesArchive.SUFFIX)
+                writeArchive(notes, archive)
+                session.exportNotesArchive(name + NotesArchive.SUFFIX, archive)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (refused: NotesRefused) {
+                session.message(refused.message.orEmpty())
+            } catch (_: Exception) {
+                session.message("生成批注包失败，请检查剩余空间")
+            } finally {
+                exporting = false
+            }
+        }
+    }
+
+    private suspend fun paperSha256(): String = withContext(Dispatchers.IO) {
+        // Imported books are named by their hash; the bundled sample is not.
+        session.book.id.takeIf { !session.book.sample } ?: NotesArchive.sha256(session.book.file.readBytes())
+    }
+
+    private suspend fun writeArchive(notes: List<Note>, archive: File) {
+        val seen = HashSet<String>()
+        val items = notes.map { note ->
+            val region = note.pin?.region ?: wholePage
+            val stem = note.contentId
+            val id = (sequenceOf(note.archiveId, stem) + generateSequence(2) { it + 1 }.map { "$stem-$it" }).first(seen::add)
+            val block = document.layout?.pages?.getOrNull(note.page)?.blocks?.map { block ->
+                val width = minOf(block.box.x1, region.right) - maxOf(block.box.x0, region.left)
+                val height = minOf(block.box.y1, region.bottom) - maxOf(block.box.y0, region.top)
+                block to maxOf(0f, width) * maxOf(0f, height)
+            }?.filter { it.second > 0 }?.maxByOrNull { it.second }?.first
+            val crop = note.pin?.image?.takeIf { it.isNotBlank() && File(it).name == it }
+                ?.let { File(session.directory, it) }
+            ArchivedNote(
+                id, note.page, block?.id ?: "page", block?.column ?: 0,
+                region, document.text(SourcePage(note.page, region)).text.take(4_000), note.text, crop,
+            )
+        }
+        val sha = paperSha256()
+        val brief = document.brief
+        // The upstream decoder also refuses a topic that ends in punctuation.
+        val topic = brief?.topic?.trimEnd('.', '_')?.ifEmpty { null } ?: "paper-${sha.take(12)}"
+        val header = NotesHeader(sha, session.book.title, brief?.space ?: "omniread", topic)
+        withContext(Dispatchers.IO) { NotesArchive.write(archive, header, items) }
+    }
+
+    private fun importArchive(uri: Uri) {
+        if (exporting) return
+        exporting = true
+        scope.launch {
+            try {
+                session.message(readArchive(uri).message)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (refused: NotesRefused) {
+                session.message(refused.message.orEmpty())
+            } catch (_: Exception) {
+                session.message("无法导入批注，请检查文件和读取权限")
+            } finally {
+                exporting = false
+            }
+        }
+    }
+
+    private suspend fun pinFor(note: ArchivedNote): Pin? = when {
+        note.crop != null -> withContext(Dispatchers.IO) {
+            val id = UUID.randomUUID().toString()
+            val image = "study-$id.png"
+            session.directory.mkdirs()
+            note.crop.copyTo(File(session.directory, image))
+            Pin(id, note.page, note.region, image, false)
+        }
+        note.region != wholePage -> document.save(SourcePage(note.page, note.region), false)
+        else -> null
+    }
+
+    private suspend fun readArchive(uri: Uri): NotesMerge {
+        val staging = withContext(Dispatchers.IO) {
+            Files.createTempDirectory(context.cacheDir.toPath(), "notes-").toFile()
+        }
+        try {
+            val sha = paperSha256()
+            val bundle = withContext(Dispatchers.IO) {
+                val copy = File(staging, "archive.zip")
+                val input = context.contentResolver.openInputStream(uri) ?: throw IOException()
+                input.use { from -> copy.outputStream().use { from.copyChecked(it, NotesArchive.MAX_BYTES) } }
+                NotesArchive.read(copy, sha, count, staging)
+            }
+            val plan = NotesMerge.plan(state.notes, bundle.notes, bundle.exportedAt)
+            val ready = plan.changes.map { change ->
+                val picture = change.picture
+                change.index to if (picture == null) change.note else change.note.copy(pin = pinFor(picture))
+            }
+            if (ready.isNotEmpty()) {
+                state.merge(
+                    ready.mapNotNull { (index, note) -> index?.let { it to note } }.toMap(),
+                    ready.filter { it.first == null }.map { it.second },
+                )
+                persist()
+                sidebar.notesChanged()
+            }
+            return plan
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { staging.deleteRecursively() }
         }
     }
 

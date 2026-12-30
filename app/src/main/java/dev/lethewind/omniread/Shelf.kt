@@ -18,6 +18,11 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.annotation.DrawableRes
+import dev.lethewind.omniread.library.ShelfFilter
+import dev.lethewind.omniread.library.ShelfSort
+import dev.lethewind.omniread.library.arrange
+import dev.lethewind.omniread.library.format
+import dev.lethewind.omniread.library.percent
 import dev.lethewind.omniread.panels.readPreview
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
@@ -32,10 +37,6 @@ private enum class Place(val title: String, @DrawableRes val icon: Int) {
     SAMPLES("示例书目", R.drawable.ic_sample), NOTES("摘录笔记", R.drawable.ic_notes),
 }
 
-private enum class Filter(val title: String) {
-    ALL("全部"), RECENT("最近阅读"), COMICS("漫画"), PAPERS("论文与文档"), MARKED("我的书签")
-}
-
 class Shelf(
     context: Context,
     private val library: Library,
@@ -43,11 +44,12 @@ class Shelf(
     private val dialogs: DeskDialogs,
     private val import: () -> Unit,
     private val open: (Book, Int?) -> Unit,
+    private val reorder: (ShelfSort) -> Unit,
 ) : FrameLayout(context) {
     private class Excerpt(val book: Book, val note: Note)
 
     private var section = Place.LIBRARY
-    private var filter = Filter.ALL
+    private var filter = ShelfFilter.ALL
     private var books = emptyList<Book>()
     private var state = ShelfState()
     private var items = emptyList<Book>()
@@ -58,7 +60,7 @@ class Shelf(
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
     private val menu = mutableMapOf<Place, NavItem>()
-    private val chips = mutableMapOf<Filter, TextView>()
+    private val chips = mutableMapOf<ShelfFilter, TextView>()
     private val heading = context.label("", 30, bold = true)
     private val summary = context.label("", 14, Ink.muted)
     private val importing = context.action("导入图书", primary = true, icon = R.drawable.ic_plus, tap = import)
@@ -77,15 +79,24 @@ class Shelf(
     private val filters = HorizontalScrollView(context).apply {
         isHorizontalScrollBarEnabled = false
         addView(context.row().apply {
-            for (entry in Filter.entries) {
+            for (entry in ShelfFilter.entries) {
                 val chip = context.action(entry.title) { show(section, entry) }.apply {
-                    minHeight = context.dp(38)
+                    minHeight = context.dp(44)
                     textSize = 13f
                 }
                 chips[entry] = chip
                 append(chip, 2)
             }
         })
+    }
+    // One large target that steps through the orders: easier to hit with a ray than a small menu.
+    private val sorting = context.action("") { reorder(state.shelfSort.next) }.apply {
+        minHeight = context.dp(44)
+        textSize = 13f
+    }
+    private val tools = context.row().apply {
+        addView(filters, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        append(sorting)
     }
     private val tiles = object : BaseAdapter() {
         override fun getCount() = items.size
@@ -135,7 +146,7 @@ class Shelf(
         show(section, filter)
     }
 
-    private fun show(next: Place, chosen: Filter) {
+    private fun show(next: Place, chosen: ShelfFilter) {
         section = next
         filter = chosen
         heading.text = next.title
@@ -153,16 +164,10 @@ class Shelf(
         items = when {
             next == Place.SAMPLES -> books.filter { it.sample }
             next != Place.LIBRARY -> emptyList()
-            else -> books.filter { book ->
-                when (chosen) {
-                    Filter.ALL -> true
-                    Filter.RECENT -> state.reading(book.id).updated > 0
-                    Filter.COMICS -> book.kind == Kind.COMIC
-                    Filter.PAPERS -> book.kind == Kind.PDF
-                    Filter.MARKED -> state.reading(book.id).bookmarks.isNotEmpty()
-                }
-            }
+            else -> arrange(books, chosen, state.shelfSort, state::reading)
         }
+        sorting.text = "排序：${state.shelfSort.title}"
+        sorting.contentDescription = "按${state.shelfSort.title}排序，点按改为按${state.shelfSort.next.title}"
         val started = books.count { state.reading(it.id).updated > 0 }
         summary.text = when (next) {
             Place.LIBRARY -> if (started == 0) "${books.size} 本图书" else "${books.size} 本图书，读过 $started 本"
@@ -173,11 +178,12 @@ class Shelf(
         val shelving = next == Place.LIBRARY || next == Place.SAMPLES
         empty.text = when {
             next == Place.NOTES -> "还没有摘录\n阅读论文时，在「笔记」中保存想法或框选内容"
-            chosen == Filter.RECENT -> "打开一本书后，可以在这里继续阅读"
-            chosen == Filter.MARKED -> "阅读时点「加书签」，在这里找回标记的图书"
+            chosen == ShelfFilter.RECENT -> "打开一本书后，可以在这里继续阅读"
+            chosen == ShelfFilter.PACKS -> "导入 .omnipack 论文包后，可以在这里找到"
+            chosen == ShelfFilter.MARKED -> "阅读时点「加书签」，在这里找回标记的图书"
             else -> "暂无图书\n导入本地文件，或连接局域网书源"
         }
-        filters.visibility = if (next == Place.LIBRARY) VISIBLE else GONE
+        tools.visibility = if (next == Place.LIBRARY) VISIBLE else GONE
         importing.visibility = if (shelving) VISIBLE else GONE
         manage.visibility = if (next == Place.LIBRARY && books.any { !it.sample }) VISIBLE else GONE
         adding.visibility = if (next == Place.SOURCES) VISIBLE else GONE
@@ -185,9 +191,9 @@ class Shelf(
         wall.visibility = if (next == Place.NOTES && excerpts.isNotEmpty()) VISIBLE else GONE
         (sources.parent as? View)?.visibility = if (next == Place.SOURCES) VISIBLE else GONE
         empty.visibility = if ((shelving && items.isEmpty()) || (next == Place.NOTES && excerpts.isEmpty())) VISIBLE else GONE
-        val recent = books.firstOrNull()?.takeIf { state.reading(it.id).updated > 0 }
+        val recent = books.firstOrNull { it.damage == null }?.takeIf { state.reading(it.id).updated > 0 }
         val spacious = layoutKind?.second == true
-        hero.visibility = if (spacious && recent != null && next == Place.LIBRARY && chosen == Filter.ALL) VISIBLE else GONE
+        hero.visibility = if (spacious && recent != null && next == Place.LIBRARY && chosen == ShelfFilter.ALL) VISIBLE else GONE
         if (hero.visibility == VISIBLE && recent != null) hero.bind(recent)
         if (next == Place.SOURCES) listSources()
         tiles.notifyDataSetChanged()
@@ -208,7 +214,7 @@ class Shelf(
             isVerticalScrollBarEnabled = false
             addView(sources)
         }
-        listOf(grid, wall, scroller, empty, heading, summary, importing, manage, adding, filters, hero)
+        listOf(grid, wall, scroller, empty, heading, summary, importing, manage, adding, tools, hero)
             .forEach { (it.parent as? ViewGroup)?.removeView(it) }
         removeAllViews()
         menu.clear()
@@ -239,7 +245,7 @@ class Shelf(
         fun section(view: View, height: Int = WRAP_CONTENT) =
             main.addView(view, LinearLayout.LayoutParams(MATCH_PARENT, height).apply { topMargin = dp(if (narrow) 14 else 24) })
         section(hero, dp(212))
-        section(filters)
+        section(tools)
         section(FrameLayout(context).apply {
             addView(grid)
             addView(wall)
@@ -260,7 +266,7 @@ class Shelf(
             fun add(item: NavItem) =
                 addView(item, LinearLayout.LayoutParams(MATCH_PARENT, dp(if (narrow) 52 else 68)).apply { bottomMargin = dp(2) })
             for (entry in Place.entries) {
-                val item = NavItem(entry.title, entry.icon, narrow) { show(entry, Filter.ALL) }
+                val item = NavItem(entry.title, entry.icon, narrow) { show(entry, ShelfFilter.ALL) }
                 menu[entry] = item
                 add(item)
             }
@@ -424,6 +430,7 @@ class Shelf(
         private val image = CoverView(context)
         private val title = context.label("", 15, bold = true)
         private val detail = context.label("", 13, Ink.muted)
+        private val marks = context.label("", 13, Ink.muted)
         private val line = ProgressLine(context)
         private var current: String? = null
         private var pending: Job? = null
@@ -438,21 +445,24 @@ class Shelf(
             title.ellipsize = TextUtils.TruncateAt.END
             // Explicit line heights align Latin and CJK captions across the wall.
             title.lineHeight = context.dp(22)
-            detail.lineHeight = context.dp(20)
-            detail.maxLines = 1
-            detail.ellipsize = TextUtils.TruncateAt.END
+            for (view in listOf(detail, marks)) {
+                view.lineHeight = context.dp(20)
+                view.maxLines = 1
+                view.ellipsize = TextUtils.TruncateAt.END
+            }
             val side = context.dp(8)
             fun text(view: View, top: Int, height: Int = WRAP_CONTENT) =
                 addView(view, LayoutParams(MATCH_PARENT, height).apply { setMargins(side, context.dp(top), side, 0) })
             text(title, 0)
             text(detail, 2)
+            text(marks, 2)
             text(line, 6)
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             // The cover itself is 3:4. Its shadow needs a little room on every side.
             val width = MeasureSpec.getSize(widthMeasureSpec) - context.dp(CoverView.WIDTH)
-            val available = grid.measuredHeight - context.dp(96)
+            val available = grid.measuredHeight - context.dp(118)
             val limit = if (layoutKind?.first == true) context.dp(300) else context.dp(465)
             val maxHeight = if (available > 0) available.coerceIn(context.dp(180), limit) else limit
             val height = minOf((width * 4f / 3).roundToInt() + context.dp(CoverView.HEIGHT), maxHeight)
@@ -465,15 +475,20 @@ class Shelf(
 
         fun bind(book: Book) {
             val progress = state.reading(book.id)
-            val comic = book.kind == Kind.COMIC
             title.text = book.title
             val place = if (progress.total == 0 && book.pageCount > 0) "未读 · ${book.pageCount} 页" else position(progress)
-            detail.text = listOfNotNull(
-                if (comic) "漫画" else "PDF", place, progress.bookmarks.size.takeIf { it > 0 }?.let { "$it 个书签" },
+            val percent = progress.percent()?.let { "$it%" }
+            detail.text = listOfNotNull(book.format, book.damage?.title ?: percent, place.takeIf { book.damage == null })
+                .joinToString(" · ")
+            detail.setTextColor(if (book.damage == null) Ink.muted else Ink.alert)
+            marks.text = listOfNotNull(
+                progress.notes.size.takeIf { it > 0 }?.let { "$it 条批注" },
+                progress.bookmarks.size.takeIf { it > 0 }?.let { "$it 个书签" },
             ).joinToString(" · ")
             line.fraction = progress.fraction
             line.visibility = if (progress.total == 0) INVISIBLE else VISIBLE
-            contentDescription = "${book.kind.title} ${book.title}，$place"
+            contentDescription = listOfNotNull("${book.kind.title} ${book.title}", book.damage?.title, place, percent,
+                marks.text.takeIf { it.isNotEmpty() }).joinToString("，")
             if (current == book.id && (image.drawable != null || pending?.isActive == true)) return
             pending?.cancel()
             current = book.id

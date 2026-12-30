@@ -37,7 +37,13 @@ private fun ContentResolver.copy(uri: Uri, output: OutputStream, limit: Long, by
     return input.use { it.copyChecked(output, limit, bytes) }
 }
 
-internal fun ContentResolver.importFile(uri: Uri, store: BookStore, documentsOnly: Boolean = false): Book {
+internal fun ContentResolver.importFile(
+    uri: Uri,
+    store: BookStore,
+    documentsOnly: Boolean = false,
+    expectedSha256: String? = null,
+    notice: (String) -> Unit = {},
+): Book {
     require(uri.scheme == "content" || uri.scheme == "file") { "文档地址无效" }
     val fallback = uri.lastPathSegment?.substringAfterLast('/') ?: "未命名"
     val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
@@ -51,8 +57,9 @@ internal fun ContentResolver.importFile(uri: Uri, store: BookStore, documentsOnl
         null
     }
     val (name, bytes) = metadata ?: (fallback to -1L)
-    return store.importBooks {
-        add(name.bookTitle(), documentsOnly = documentsOnly) { output -> copy(uri, output, MAX_BOOK_BYTES, bytes) }
+    return store.importBooks(notice) {
+        add(name.bookTitle(), documentsOnly = documentsOnly, pack = name.isPackName(),
+            expectedSha256 = expectedSha256) { output -> copy(uri, output, MAX_BOOK_BYTES, bytes) }
     }.single()
 }
 
@@ -62,13 +69,13 @@ internal class DocumentTree(private val resolver: ContentResolver, private val t
 
     private fun document(id: String) = DocumentsContract.buildDocumentUriUsingTree(tree, id)
 
-    fun importInto(store: BookStore): List<Book> {
+    fun importInto(store: BookStore, notice: (String) -> Unit = {}): List<Book> {
         val root = DocumentsContract.getTreeDocumentId(tree)
         val columns = arrayOf(Document.COLUMN_DISPLAY_NAME)
         val title = resolver.query(document(root), columns, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) cursor.name("图片集") else null
         }
-        return store.importBooks { visit(root, title ?: "图片集", 0) }
+        return store.importBooks(notice) { visit(root, title ?: "图片集", 0) }
     }
 
     private fun children(id: String): List<Item> {
@@ -106,7 +113,7 @@ internal class DocumentTree(private val resolver: ContentResolver, private val t
             if (item.directory) {
                 visit(item.id, item.name, depth + 1)
             } else if (!item.image) {
-                add(item.name.bookTitle()) { output ->
+                addOrSkip(item.name, item.name.bookTitle(), item.name.isPackName()) { output ->
                     resolver.copy(document(item.id), output, MAX_BOOK_BYTES, item.bytes)
                 }
             }

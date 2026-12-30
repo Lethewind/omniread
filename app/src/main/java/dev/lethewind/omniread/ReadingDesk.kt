@@ -22,6 +22,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.ViewCompat
 import androidx.lifecycle.findViewTreeLifecycleOwner
+import dev.lethewind.omniread.omnipack.PackRefused
 import dev.lethewind.omniread.comic.ComicReader
 import dev.lethewind.omniread.comic.ComicView
 import dev.lethewind.omniread.library.BookLibrary
@@ -142,13 +143,16 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
         ViewCompat.addOnUnhandledKeyEventListener(this, unhandledKey)
         scope = MainScope()
         dialogs = DeskDialogs(context, scope, store, bridge, library, drawer, ::refresh, ::addAndOpen, ::removeBook)
-        shelf = Shelf(context, library, scope, dialogs, ::pick, ::openBook)
+        shelf = Shelf(context, library, scope, dialogs, ::pick, ::openBook) { sort ->
+            store.update { it.copy(shelfSort = sort) }
+            refresh()
+        }
         addView(shelf)
         addView(drawer)
         addView(loading)
         context.hostActivity()?.let { activity ->
             activity.onBackPressedDispatcher.addCallback(back)
-            documents = Documents(activity, scope, ::message, ::importBook)
+            documents = Documents(activity, scope, ::message, dialogs::rescueNotes, ::importBook)
         }
         scope.launch { store.writeErrors.collect { message("阅读记录保存失败，请检查可用存储空间") } }
         load()
@@ -217,6 +221,8 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
                 action()
             } catch (cancel: CancellationException) {
                 throw cancel
+            } catch (refused: PackRefused) {
+                explain(refused.message.orEmpty())
             } catch (_: Exception) {
                 message(error)
             } finally {
@@ -230,8 +236,7 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
             for (intent in inbox.requests) {
                 operation?.join()
                 runOperation("正在打开文档…", "无法打开，请检查文档格式或重新授权读取") {
-                    val uri = withContext(Dispatchers.IO) { context.bookUri(intent) }
-                    importAndOpen(requireNotNull(uri), tree = false, external = true)
+                    importAndOpen(tree = false) { listOf(library.importIntent(context, intent, it)) }
                 }
             }
         }
@@ -239,13 +244,16 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
 
     private fun importBook(uri: Uri, tree: Boolean) {
         runOperation("正在导入…", "无法导入，请检查文件格式和读取权限") {
-            importAndOpen(uri, tree, external = false)
+            importAndOpen(tree) {
+                if (tree) library.importTree(uri, it) else listOf(library.importFile(uri, notice = it))
+            }
         }
     }
 
-    private suspend fun importAndOpen(uri: Uri, tree: Boolean, external: Boolean) {
+    private suspend fun importAndOpen(tree: Boolean, add: suspend ((String) -> Unit) -> List<Book>) {
         store.load()
-        val added = if (tree) library.importTree(uri) else listOf(library.importFile(uri, external))
+        val notices = mutableListOf<String>()
+        val added = add(notices::add)
         books = (added + library.books()).distinctBy { it.id }
         refresh()
         when (added.size) {
@@ -257,6 +265,7 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
             }
             else -> message("已导入 ${added.size} 本图书")
         }
+        notices.forEach(::explain)
     }
 
     private fun removeBook(book: Book) {
@@ -276,10 +285,30 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
 
     private fun openBook(book: Book, page: Int? = null) {
         if (session != null) return
+        if (book.damage != null) return explainDamage(book)
         runOperation("正在打开…", "文件读取失败，请检查文档或重新导入") {
-            showReader(book)
+            try {
+                showReader(book)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (failure: Exception) {
+                val damage = library.inspect(book) ?: throw failure
+                markDamaged(book, damage)
+                return@runOperation
+            }
             if (page != null) session?.reader?.goTo(page)
         }
+    }
+
+    private fun markDamaged(book: Book, damage: Damage) {
+        val broken = book.copy(damage = damage)
+        books = books.map { if (it.id == book.id) broken else it }
+        refresh()
+        explainDamage(broken)
+    }
+
+    private fun explainDamage(book: Book) = dialogs.damaged(book) {
+        documents?.pick(false) ?: message("文件选择器不可用")
     }
 
     private suspend fun showReader(book: Book) {
@@ -344,12 +373,16 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
 
     private fun message(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
 
+    private fun explain(text: String) = Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+
     private inner class Session(override val book: Book, override val directory: File) : ReaderSession {
         override val scope = CoroutineScope(this@ReadingDesk.scope.coroutineContext + SupervisorJob(this@ReadingDesk.scope.coroutineContext[Job]))
         override val progress get() = store.state.reading(book.id)
         override val ai: Inference get() = bridge.active
         val overlay = FrameLayout(context)
         override val panels: Panels = PinPanels(overlay)
+        override val spatialCore get() = store.state.spatialCore
+        override fun setSpatialCore(on: Boolean) = store.update { it.copy(spatialCore = on) }
         private val content = context.column().apply {
             clipChildren = false
             background = if (book.kind == Kind.COMIC) Room.cinema() else Room.study()
@@ -405,8 +438,25 @@ class ReadingDesk(context: Context) : FrameLayout(context) {
 
         override fun message(text: String) = this@ReadingDesk.message(text)
 
+        override fun unreadable() {
+            this@ReadingDesk.scope.launch {
+                val damage = library.inspect(book) ?: return@launch
+                if (session !== this@Session) return@launch
+                closeReader()
+                markDamaged(book, damage)
+            }
+        }
+
         override fun export(name: String, markdown: String) {
             documents?.export(name, markdown) ?: message("文件选择器不可用")
+        }
+
+        override fun exportNotesArchive(name: String, archive: File) {
+            documents?.exportNotes(name, archive) ?: message("文件选择器不可用")
+        }
+
+        override fun pickNotesArchive(picked: (Uri) -> Unit) {
+            documents?.pickNotes { if (session === this) picked(it) } ?: message("文件选择器不可用")
         }
 
         fun dispose() {

@@ -42,6 +42,7 @@ import dev.lethewind.omniread.tool
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -60,6 +61,9 @@ class ComicReader(
     private var pendingScroll = 0f
     private var repaint = false
     private var rendering: Job? = null
+    private var warming: Job? = null
+    /** The next frame shows another place, which must not wait for the refinement. */
+    private var moving = true
     private var translating: Job? = null
     private var closed = false
     private val patches = session.progress.captions.associateTo(linkedMapOf()) {
@@ -199,6 +203,23 @@ class ComicReader(
             updateSensor()
             controls()
         }
+        val spatial = session.spatialCore
+        command(if (spatial) "精修 开" else "精修 关", R.drawable.ic_spark, active = spatial) { setSpatialCore(!spatial) }
+    }
+
+    private fun setSpatialCore(on: Boolean) {
+        fun apply() {
+            session.setSpatialCore(on)
+            controls()
+            redraw()
+        }
+        if (!on) return apply()
+        // The first use loads the library, which does not belong on the main thread.
+        session.scope.launch {
+            val available = withContext(Dispatchers.IO) { SpatialCore.available }
+            if (closed) return@launch
+            if (available) apply() else session.message("本机无法使用气泡精修，继续使用原版处理")
+        }
     }
 
     private fun LinearLayout.editingTools() {
@@ -282,6 +303,7 @@ class ComicReader(
         if (editing) edit(false)
         rendering?.cancel()
         position = Position(page)
+        moving = true
         pendingTurns = 0
         pendingScroll = 0f
         redraw()
@@ -291,16 +313,19 @@ class ComicReader(
         if (closed || input != null) return
         if (editing) edit(false)
         pendingTurns += step
+        moving = true
         redraw()
     }
 
     private fun scroll(pixels: Float) {
         if (options.mode != ReadingMode.STRIP || editing || closed) return
         pendingScroll += pixels
+        moving = true
         redraw()
     }
 
     private fun redraw() {
+        warming?.cancel()
         if (closed || surface.width <= 0 || surface.height <= 0) return
         // A resize or lettering change can coincide with a turn. Finish that relative move
         // before painting the updated state. Only an absolute jump supersedes it.
@@ -312,6 +337,8 @@ class ComicReader(
             try {
                 do {
                     repaint = false
+                    val quick = moving
+                    moving = false
                     val turns = pendingTurns
                     val scroll = pendingScroll
                     pendingTurns = 0
@@ -322,6 +349,7 @@ class ComicReader(
                     val layout = options
                     val frame = images.frame(
                         position, layout, surface.width, surface.height, turns, scroll, shown, vertical,
+                        session.spatialCore, quick,
                     )
                     position = frame.position
                     surface.frame = frame
@@ -330,6 +358,7 @@ class ComicReader(
                         "${shownPages.first()}–${shownPages.last()} / ${frame.total}"
                     } else "${position.page + 1} / ${frame.total}"
                     session.report(position.page, frame.total, ComicView(layout, position.fraction))
+                    if (!repaint) warm(frame, layout, shown, vertical)
                 } while (repaint)
             } catch (cancel: CancellationException) {
                 throw cancel
@@ -337,6 +366,29 @@ class ComicReader(
                 session.message("页面读取失败，请重试或跳至其他页")
             } finally {
                 if (translating?.isActive != true) loading.visibility = View.GONE
+            }
+        }
+    }
+
+    /** Refines the page on screen if it was shown in a hurry, then paints the next one ahead. */
+    private fun warm(frame: Frame, layout: Options, shown: List<Patch>, vertical: Boolean) {
+        if (!session.spatialCore) return
+        warming = session.scope.launch {
+            delay(120)
+            try {
+                suspend fun paint(turns: Int) =
+                    images.warm(frame.position, layout, frame.width, frame.height, turns, shown, vertical)
+                if (frame.rough) {
+                    paint(0)
+                    // This cancels the current job. The refined frame continues with the next page.
+                    redraw()
+                } else paint(1)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // The page on screen stays as it is, and a turn paints its page by itself.
+            } catch (_: OutOfMemoryError) {
+                // Painting ahead is optional.
             }
         }
     }
@@ -387,7 +439,7 @@ class ComicReader(
         val ai = session.ai
         translating = session.scope.launch {
             try {
-                val detected = if (manual) null else images.detect(page, point)
+                val detected = if (manual) null else images.detect(page, point, session.spatialCore)
                 val bubble = Bubble(page, detected ?: BrightBubbles.manual(point))
                 surface.selection = bubble
                 controls()
@@ -549,6 +601,7 @@ class ComicReader(
         lifecycle?.removeObserver(observer)
         tilt.stop()
         rendering?.cancel()
+        warming?.cancel()
         cancelTranslation()
         surface.frame = null
         images.close()

@@ -12,6 +12,7 @@ import android.graphics.RectF
 import android.graphics.pdf.LoadParams
 import android.graphics.pdf.RenderParams
 import android.graphics.pdf.content.PdfPageTextContent
+import android.graphics.pdf.models.PageMatchBounds
 import android.graphics.pdf.models.selection.PageSelection
 import android.graphics.pdf.models.selection.SelectionBoundary
 import android.os.Looper
@@ -115,6 +116,11 @@ class PageProcessor {
         return PageSelection(index, start, end, listOf(content))
     }
 
+    @Implementation fun searchPageText(index: Int, query: String): List<PageMatchBounds> {
+        check(index == 2)
+        return pieces.filter { query in it.first }.map { (text, box) -> PageMatchBounds(listOf(box), lastPage.indexOf(text)) }
+    }
+
     @Implementation fun renderPage(
         index: Int, bitmap: Bitmap, clip: Rect?, matrix: Matrix?, params: RenderParams, enabled: Boolean,
     ) {
@@ -124,11 +130,13 @@ class PageProcessor {
             drawRect(100f, 100f, 300f, 300f, Paint().apply { color = Color.BLUE })
         }
         if (bitmap.width == 512) sawTile = true
+        renders += index to bitmap.width
     }
 
     companion object {
         @Volatile var closed = 0
         @Volatile var sawTile = false
+        val renders = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, Int>>()
         @Volatile var scanned = false
     }
 }
@@ -144,6 +152,7 @@ class StudyReaderTest {
     @Before fun create() {
         PageProcessor.closed = 0
         PageProcessor.sawTile = false
+        PageProcessor.renders.clear()
         PageProcessor.scanned = false
         session = TestSession(folder.root, folder.newFile("study.pdf"))
         reader = StudyReader(RuntimeEnvironment.getApplication(), session)
@@ -363,6 +372,112 @@ class StudyReaderTest {
         await { text("没有找到「不存在」") != null }
     }
 
+    private val sheet get() = reader.descendants.filterIsInstance<StudyPageView>().single()
+
+    private fun settle() = repeat(20) {
+        looper.idleFor(50, TimeUnit.MILLISECONDS)
+        Thread.sleep(10)
+    }
+
+    private fun openHit(position: Int) {
+        tap("检索")
+        reader.descendants.filterIsInstance<EditText>().single().setText("正文片段")
+        tap("查找")
+        await { text("3 页 · 共 3 处") != null }
+        val list = reader.descendants.filterIsInstance<ListView>().single()
+        await { list.childCount == 3 }
+        list.performItemClick(list.getChildAt(position), position, position.toLong())
+        await { sheet.spots.isNotEmpty() }
+    }
+
+    @Test fun searchHitIsMarkedBrieflyWithoutBecomingASelection() {
+        val words = Region(.3f, .275f, .525f, .35f)
+        openHit(1)
+        assertEquals(listOf(words), sheet.spots)
+        assertEquals(null, sheet.region)
+        looper.idleFor(Spotlight.DURATION + 100, TimeUnit.MILLISECONDS)
+        assertTrue(sheet.spots.isEmpty())
+        // The last page reports its text without boxes, so the platform search answers.
+        openHit(2)
+        assertEquals(listOf(words), sheet.spots)
+    }
+
+    @Test fun turningThePageOrFramingRemovesTheMarkAtOnce() {
+        openHit(1)
+        assertTrue(reader.handleKey(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_VOLUME_UP)))
+        assertTrue(sheet.spots.isEmpty())
+        assertEquals(0, session.progress.page)
+        settle()
+        assertTrue("a turn marks nothing", sheet.spots.isEmpty())
+        openHit(1)
+        selectCenter()
+        assertTrue(sheet.spots.isEmpty())
+        assertEquals(Region(.25f, .25f, .75f, .75f), sheet.region)
+        settle()
+        assertTrue(sheet.spots.isEmpty())
+    }
+
+    @Test fun aMarkStillBeingLocatedNeverAppearsAfterLeavingThePage() {
+        val answer = kotlinx.coroutines.CompletableDeferred<List<Region>>()
+        sheet.spotlight { answer.await() }
+        reader.goTo(0)
+        answer.complete(listOf(Region(.1f, .1f, .2f, .2f)))
+        settle()
+        assertTrue(sheet.spots.isEmpty())
+        sheet.spotlight { error("unreadable") }
+        settle()
+        assertTrue(sheet.spots.isEmpty())
+    }
+
+    @Test fun theDrawnMarkLiesOnTheTextAtEachZoom() {
+        val words = Region(.3f, .275f, .525f, .35f)
+        val page = sheet
+        val width = page.width
+        val height = page.height
+        fun capture(): IntArray {
+            val image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            page.draw(Canvas(image))
+            return IntArray(width * height).also { image.getPixels(it, 0, width, 0, 0, width, height) }
+        }
+        for ((percentage, factor) in listOf(100 to 1f, 125 to 1.25f, 150 to 1.2f)) {
+            page.zoom(factor)
+            settle()
+            assertEquals(percentage, page.percentage)
+            val plain = capture()
+            page.spotlight { listOf(words) }
+            looper.idleFor(200, TimeUnit.MILLISECONDS)
+            val marked = capture()
+            val changed = plain.indices.filter { plain[it] != marked[it] }
+            assertTrue(changed.isNotEmpty())
+            // The square sheet stays centred. The frame is drawn six pixels outside the words.
+            fun x(value: Float) = width / 2f + (value - .5f) * height * percentage / 100
+            fun y(value: Float) = height / 2f + (value - .5f) * height * percentage / 100
+            assertEquals(x(words.left) - 6, changed.minOf { it % width }.toFloat(), 1.5f)
+            assertEquals(x(words.right) + 6, changed.maxOf { it % width } + 1f, 1.5f)
+            assertEquals(y(words.top) - 6, changed.minOf { it / width }.toFloat(), 1.5f)
+            assertEquals(y(words.bottom) + 6, changed.maxOf { it / width } + 1f, 1.5f)
+            looper.idleFor(Spotlight.DURATION, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test fun neighboursAreRenderedAheadSoATurnDrawsAtOnce() {
+        reader.goTo(1)
+        await { listOf(0, 2).all { page -> PageProcessor.renders.count { it.first == page && it.second != 1120 } >= 4 } }
+        settle()
+        val before = PageProcessor.renders.size
+        reader.goTo(2)
+        // Nothing has run on the looper since the turn.
+        val image = Bitmap.createBitmap(sheet.width, sheet.height, Bitmap.Config.ARGB_8888)
+        sheet.draw(Canvas(image))
+        assertEquals(Color.BLUE, image.getPixel(sheet.width / 2, sheet.height / 2))
+        settle()
+        assertEquals("a visited page is not rendered twice", before, PageProcessor.renders.size)
+        sheet.zoom(1.5f)
+        await { PageProcessor.renders.size > before }
+        settle()
+        assertTrue(PageProcessor.renders.drop(before).all { it.first == 2 })
+    }
+
     @Test fun swipesTurnAZoomedPageOnlyFromItsEdge() {
         val page = reader.descendants.filterIsInstance<StudyPageView>().single()
         reader.goTo(0)
@@ -523,6 +638,7 @@ class StudyReaderTest {
         assertFalse(light.contains("base64"))
         tap("复制纯文字")
         val clipboard = reader.context.getSystemService(ClipboardManager::class.java)
+        await { clipboard.hasPrimaryClip() }
         assertEquals(light, clipboard.primaryClip!!.getItemAt(0).text.toString())
         tap("导出 Markdown · 1 条")
         await { session.markdown != light }

@@ -2,6 +2,7 @@ package dev.lethewind.omniread
 
 import android.content.Context
 import android.util.AtomicFile
+import dev.lethewind.omniread.library.ShelfSort
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -33,6 +34,9 @@ data class ShelfState(
     val progress: Map<String, Progress> = emptyMap(),
     val sources: List<Source> = emptyList(),
     val endpoint: Endpoint = Endpoint(),
+    val spatialCore: Boolean = false,
+    val omniPack: Boolean = true,
+    val shelfSort: ShelfSort = ShelfSort.RECENT,
 ) {
     fun reading(id: String): Progress = progress[id] ?: Progress()
 }
@@ -50,6 +54,8 @@ class ReadingStore(private val root: () -> File) {
     var recovered = false
         private set
     val state: ShelfState get() = checkNotNull(loaded)
+    /** On until the reader turns it off. */
+    val omniPack: Boolean get() = loaded?.omniPack ?: true
 
     suspend fun load(): ShelfState = initialLoad.withLock {
         loaded?.let { return it }

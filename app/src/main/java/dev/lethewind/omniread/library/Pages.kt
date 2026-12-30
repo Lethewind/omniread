@@ -22,7 +22,7 @@ private const val MAX_ENTRIES = 20_000
 private const val MAX_EDGE = 4096
 private const val MAX_DECODE_PIXELS = 16L * 1024 * 1024
 
-private fun File.header(): String {
+internal fun File.header(): String {
     val header = ByteArray(5)
     inputStream().use { it.read(header) }
     return header.toString(Charsets.US_ASCII)

@@ -21,8 +21,11 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
+import android.widget.TextView
 import androidx.core.view.children
 import androidx.core.widget.doAfterTextChanged
+import dev.lethewind.omniread.omnipack.Heading
+import dev.lethewind.omniread.omnipack.OmniPack
 import dev.lethewind.omniread.Engine
 import dev.lethewind.omniread.Glass
 import dev.lethewind.omniread.Ink
@@ -66,9 +69,11 @@ internal class StudySidebar(
     private val currentPage: () -> Int,
     private val jump: (SourcePage) -> Unit,
     /** Follows a search hit. The list may stay beside the page while there is room for both. */
-    private val visit: (SourcePage) -> Unit,
+    private val visit: (SourcePage, String) -> Unit,
     private val record: (SourcePage, String?, () -> Unit) -> Unit,
     private val export: (List<Note>, NoteExport) -> Unit,
+    private val exportArchive: () -> Unit,
+    private val importArchive: () -> Unit,
     private val changed: () -> Unit,
 ) : LinearLayout(context) {
     private val gap = context.dp(12)
@@ -135,7 +140,7 @@ internal class StudySidebar(
     }
 
     private enum class Tab(val title: String, val icon: Int = 0) {
-        CONTENTS("目录"), SEARCH("检索"), BOOKMARKS("书签"),
+        CONTENTS("目录"), SEARCH("检索"), BOOKMARKS("书签"), BRIEF("简报"),
         COMPANION("伴读", R.drawable.ic_spark), NOTES("笔记", R.drawable.ic_notes),
     }
 
@@ -144,6 +149,7 @@ internal class StudySidebar(
             Tab.CONTENTS -> contents(currentPage())
             Tab.SEARCH -> search()
             Tab.BOOKMARKS -> bookmarks()
+            Tab.BRIEF -> briefing()
             Tab.COMPANION -> target?.let(::companion)
             Tab.NOTES -> target?.let(::notes)
         }
@@ -162,7 +168,8 @@ internal class StudySidebar(
                 setPadding(inset, inset, inset, inset)
                 background = context.rounded(Glass.well, PILL)
                 // Finding a place and working on a source are separate groups.
-                for (entry in Tab.entries.filter { (it.icon == 0) == (tab.icon == 0) }) {
+                val shown = Tab.entries.filter { it != Tab.BRIEF || document.brief != null }
+                for (entry in shown.filter { (it.icon == 0) == (tab.icon == 0) }) {
                     addView(context.action(entry.title) { if (entry != tab) show(entry, target) }.apply {
                         minHeight = context.dp(40)
                         select(entry == tab)
@@ -206,7 +213,9 @@ internal class StudySidebar(
             active.launch { image.load(source) }
         }
 
-    fun contents(current: Int) {
+    fun contents(current: Int) = contents(current, document.outline.isNotEmpty())
+
+    private fun contents(current: Int, outline: Boolean) {
         val active = open(Tab.CONTENTS)
         val page = input("页码（1–$pageCount）").apply {
             inputType = InputType.TYPE_CLASS_NUMBER
@@ -225,8 +234,96 @@ internal class StudySidebar(
             addView(page, weighted())
             append(context.action("跳转", true, tap = ::go))
         })
-        addView(entries(active, List(pageCount, ::SourcePage), current = current).apply { setSelection(current) }, listParams())
+        if (document.outline.isNotEmpty()) {
+            item(context.action(if (outline) "按页浏览" else "查看大纲") { contents(current, !outline) })
+        }
+        if (outline) {
+            addView(headings(document.outline), listParams())
+        } else {
+            addView(entries(active, List(pageCount, ::SourcePage), current = current).apply { setSelection(current) }, listParams())
+        }
     }
+
+    private fun scrolling(fill: LinearLayout.() -> Unit) = ScrollView(context).apply {
+        addView(context.column().apply(fill))
+    }
+
+    /** A left-aligned entry of up to two lines. The page number leads, so cutting the text keeps it. */
+    private fun reference() = context.label("", 14).apply {
+        maxLines = 2
+        ellipsize = TextUtils.TruncateAt.END
+        setLineSpacing(context.dp(4).toFloat(), 1f)
+        minHeight = context.dp(44)
+        setPadding(context.dp(14), context.dp(8), context.dp(14), context.dp(8))
+    }
+
+    /** A pack may carry thousands of headings, so only the visible rows exist. */
+    private fun headings(outline: List<Heading>) = ListView(context).apply {
+        divider = null
+        dividerHeight = context.dp(6)
+        isVerticalScrollBarEnabled = false
+        selector = context.rounded(Glass.hover, 16)
+        isFastScrollEnabled = outline.size > 20
+        adapter = object : BaseAdapter() {
+            override fun getCount() = outline.size
+            override fun getItem(position: Int) = outline[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val heading = outline[position]
+                val row = convertView as? TextView ?: reference().apply { background = context.rounded(Glass.control, 16) }
+                row.text = "第 ${heading.page + 1} 页 · ${heading.text}"
+                row.setPaddingRelative(context.dp(if (heading.title) 14 else 34), row.paddingTop, row.paddingEnd,
+                    row.paddingBottom)
+                return row
+            }
+        }
+        setOnItemClickListener { _, _, position, _ ->
+            jump(SourcePage(outline[position].page, outline[position].region))
+        }
+    }
+
+    fun briefing() {
+        val brief = document.brief ?: return
+        open(Tab.BRIEF)
+        addView(scrolling {
+            fun line(text: String, size: Int = 14, color: Int = Ink.text, space: Int = gap) {
+                if (text.isNotBlank()) item(context.label(text, size, color).apply {
+                    setLineSpacing(context.dp(4).toFloat(), 1f)
+                }, space)
+            }
+            fun references(refs: List<OmniPack.Ref>) {
+                for (ref in refs) {
+                    val cited = document.cite(ref)
+                    val region = cited.region
+                    if (region == null || ref.page !in 0 until pageCount) {
+                        line("第 ${ref.page + 1} 页 · 原文位置不可用", 13, Ink.muted, context.dp(6))
+                    } else {
+                        item(reference().apply {
+                            text = "第 ${ref.page + 1} 页 · ${cited.excerpt}"
+                            glyph(R.drawable.ic_jump)
+                            isFocusable = true
+                            background = context.surface(Glass.control, 16)
+                            setOnClickListener { jump(SourcePage(ref.page, region)) }
+                        }, context.dp(6))
+                    }
+                }
+            }
+            line("知识简报", 18)
+            line("${brief.space} · ${brief.topic}", 13, Ink.muted, context.dp(6))
+            references(brief.refs)
+            for (analogy in brief.analogies) {
+                line(analogy.title, 15, space = context.dp(20))
+                line(analogy.summary)
+                line(if (analogy.mismatchRisk.isBlank()) "" else "类比局限：${analogy.mismatchRisk}", 13, Ink.muted)
+                line("来自 ${analogy.originSpace}", 12, Ink.muted, context.dp(4))
+                references(analogy.refs)
+            }
+            if (brief.notes.isNotEmpty()) line("相关笔记", 15, space = context.dp(20))
+            for (note in brief.notes) line(note.excerpt, 13)
+        }, listParams())
+    }
+
+    fun notesChanged() = refreshNotes()
 
     private fun hint(text: String) = context.label(text, 14, Ink.muted).apply {
         gravity = Gravity.CENTER
@@ -251,7 +348,7 @@ internal class StudySidebar(
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup) =
                     (convertView as? HitRow ?: HitRow()).apply { bind(result.hits[position]) }
             }
-            results.setOnItemClickListener { _, _, position, _ -> visit(SourcePage(result.hits[position].page)) }
+            results.setOnItemClickListener { _, _, position, _ -> visit(SourcePage(result.hits[position].page), result.query) }
         }
         val keyword = context.editor("输入关键词", single = true).apply {
             imeOptions = EditorInfo.IME_ACTION_SEARCH
@@ -455,7 +552,16 @@ internal class StudySidebar(
 
     private fun showNotes(source: SourcePage) {
         val active = open(Tab.NOTES, source)
-        item(sourceHeader(active, source))
+        // Short windows cannot hold the whole pane. Everything above the exports scrolls, so that
+        // the exports stay on screen; tall windows give the spare height to the list.
+        val body = context.column()
+        addView(ScrollView(context).apply {
+            isFillViewport = true
+            // Stays drawn, to show that there is more when the pane does scroll.
+            isScrollbarFadingEnabled = false
+            addView(body)
+        }, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        body.item(sourceHeader(active, source))
         val key = source.copy(pin = null)
         val editor = input("记录想法…").apply {
             minLines = 2
@@ -468,8 +574,8 @@ internal class StudySidebar(
                 if (body.isNullOrEmpty()) drafts.remove(key) else drafts[key] = body.toString()
             }
         }
-        item(editor)
-        item(context.row().apply {
+        body.item(editor)
+        body.item(context.row().apply {
             addView(context.action("摘录", icon = R.drawable.ic_quote) {
                 record(source, null, ::refreshNotes)
             }, weighted())
@@ -483,13 +589,24 @@ internal class StudySidebar(
                 }
             }, weighted().apply { marginStart = context.dp(10) })
         })
+        body.item(context.row().apply {
+            addView(context.action("导出批注包", icon = R.drawable.ic_export) { exportArchive() }.apply {
+                describe("导出 .omninotes.zip")
+            }, weighted())
+            addView(context.action("导入批注包") { importArchive() }.apply {
+                describe("导入 .omninotes.zip")
+            }, weighted().apply { marginStart = context.dp(10) })
+        }, context.dp(8))
         if (state.notes.isEmpty()) {
-            addView(hint("摘录会连同原图和页码一起保存，\n可导出为 Markdown。"), listParams())
+            body.addView(hint("摘录会连同原图和页码一起保存，\n可导出为 Markdown。"), listParams())
             return
         }
         val notes = state.notes.asReversed()
         val sources = notes.map { note -> note.pin?.let { SourcePage(it) } ?: SourcePage(note.page) }
-        addView(entries(active, sources, notes), listParams())
+        body.addView(entries(active, sources, notes).apply {
+            // Lets a drag on the list scroll the list rather than the pane around it.
+            isNestedScrollingEnabled = true
+        }, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = gap })
         item(context.row().apply {
             addView(context.action("复制纯文字", icon = R.drawable.ic_copy) {
                 export(state.notes, NoteExport.CLIPBOARD)

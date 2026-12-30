@@ -1,5 +1,6 @@
 package dev.lethewind.omniread.study
 
+import dev.lethewind.omniread.Region
 import java.text.Normalizer
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -50,6 +51,30 @@ internal fun searchPattern(query: String): Regex? {
         }
     }
     return Regex(pattern, RegexOption.IGNORE_CASE)
+}
+
+private const val MAX_PLACES = 24
+
+/** Boxes of the printed lines that hold a match. A match broken over two lines marks both. */
+internal fun matchedRegions(query: String, lines: List<Pair<String, Region>>): List<Region> {
+    val pattern = searchPattern(query) ?: return emptyList()
+    val starts = IntArray(lines.size)
+    val text = buildString {
+        for ((index, line) in lines.withIndex()) {
+            if (index > 0) append('\n')
+            starts[index] = length
+            append(plain(line.first))
+        }
+    }
+    val found = linkedSetOf<Region>()
+    for (match in pattern.findAll(text)) {
+        for (index in lines.indices) {
+            val end = if (index + 1 < lines.size) starts[index + 1] - 1 else text.length
+            if (starts[index] <= match.range.last && end > match.range.first) found += lines[index].second
+        }
+        if (found.size >= MAX_PLACES) break
+    }
+    return found.take(MAX_PLACES)
 }
 
 private fun hit(page: Int, count: Int, text: String, match: IntRange): SearchHit {

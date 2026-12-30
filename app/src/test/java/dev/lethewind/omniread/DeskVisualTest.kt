@@ -19,6 +19,8 @@ import android.widget.GridView
 import android.widget.ImageView
 import android.widget.ListView
 import android.widget.TextView
+import dev.lethewind.omniread.comic.HostSpatialCore
+import dev.lethewind.omniread.comic.SpatialCore
 import androidx.activity.ComponentActivity
 import androidx.core.view.descendants
 import dev.lethewind.omniread.comic.Bend
@@ -46,6 +48,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowToast
 
 @RunWith(RobolectricTestRunner::class)
 @Config(
@@ -192,6 +195,29 @@ class DeskVisualTest {
         await("previous single page") { state.reading(book.id).page == 1 }
         click("返回书架")
         assertFalse(desk.interceptPageKey(down))
+    }
+
+    @Test fun spatialRepairToggleRefusesWithoutLibraryThenPersistsAndRepaints() = withDesk {
+        try {
+            SpatialCore.loader = { throw UnsatisfiedLinkError("missing") }
+            SpatialCore.reset()
+            open(Kind.COMIC)
+            assertFalse(state.spatialCore)
+            click("版式")
+            click("精修 关")
+            // The library is loaded off the main thread.
+            await("refusal") { ShadowToast.getTextOfLatestToast()?.contains("无法使用气泡精修") == true }
+            assertFalse(state.spatialCore)
+            HostSpatialCore.install()
+            click("精修 关")
+            await("repair on") { state.spatialCore }
+            settle()
+            checkControls()
+            click("精修 开")
+            await("repair off") { !state.spatialCore }
+        } finally {
+            HostSpatialCore.restore()
+        }
     }
 
     @Test fun browseSamplesBookmarkAndResume() = withDesk {
@@ -709,6 +735,44 @@ class DeskVisualTest {
     }
 
     @Test @Config(qualifiers = "zh-rCN-w800dp-h540dp-land-mdpi")
+    fun compactNotesKeepEveryExportReachable() = withDesk {
+        open(Kind.PDF)
+        capture("ready", 100, save = false)
+        click("笔记")
+        click("摘录")
+        await("excerpt") { state.progress.values.any { it.notes.size == 1 } }
+        settle()
+        reader.descendants.filterIsInstance<EditText>().first { it.isShown }.setText("矮窗口里的第二条笔记。")
+        click("保存笔记")
+        await("note") { state.progress.values.any { it.notes.size == 2 } }
+        capture("33-compact-notes", 50)
+        fun button(text: String) = reader.descendants.filterIsInstance<TextView>().single { it.isShown && it.text == text }
+        fun assertOnScreen(text: String) {
+            val view = button(text)
+            val visible = Rect()
+            assertTrue("$text is off the pane", view.getGlobalVisibleRect(visible))
+            assertEquals("$text is cut", view.height, visible.height())
+        }
+        // The exports and the note actions need no scrolling.
+        for (text in listOf("导出 Markdown · 2 条", "复制纯文字", "导出纯文字", "保存笔记")) assertOnScreen(text)
+        // The archive actions are at most one scroll away.
+        val archive = button("导出批注包")
+        archive.requestRectangleOnScreen(Rect(0, 0, archive.width, archive.height), true)
+        settle()
+        assertOnScreen("导出批注包")
+        assertOnScreen("导入批注包")
+        assertOnScreen("导出 Markdown · 2 条")
+        capture("34-compact-notes-scrolled", 50)
+        val list = reader.descendants.filterIsInstance<ListView>().single { it.isShown }
+        list.requestRectangleOnScreen(Rect(0, 0, list.width, list.height), true)
+        settle()
+        val shown = Rect()
+        assertTrue("saved notes are unreachable", list.getGlobalVisibleRect(shown) && shown.height() >= 80)
+        assertOnScreen("导出 Markdown · 2 条")
+        capture("35-compact-notes-list", 50)
+    }
+
+    @Test @Config(qualifiers = "zh-rCN-w800dp-h540dp-land-mdpi")
     fun compactShelfFiltersBothFormats() = withDesk {
         capture("07-compact", 300)
         assertTrue(grid.getChildAt(0).bottom <= grid.height)
@@ -718,5 +782,42 @@ class DeskVisualTest {
         assertEquals(Kind.COMIC, (grid.adapter.getItem(0) as Book).kind)
         click("论文与文档")
         assertEquals(Kind.PDF, (grid.adapter.getItem(0) as Book).kind)
+    }
+
+    @Test fun shelfSortsInPlaceAndShowsProgressAndNotes() = withDesk {
+        val paper = (0 until grid.count).map { grid.adapter.getItem(it) as Book }.first { it.kind == Kind.PDF }
+        ReadingStore.shared(desk.context).changeBook(paper.id) {
+            it.copy(page = 0, total = 4, notes = listOf(Note(0, "一"), Note(1, "二")), bookmarks = setOf(1))
+        }
+        fun order() = (0 until grid.count).map { (grid.adapter.getItem(it) as Book).kind }
+        for ((sort, kinds) in listOf(
+            "排序：最近阅读" to listOf(Kind.PDF, Kind.COMIC),
+            "排序：标题" to listOf(Kind.PDF, Kind.COMIC),
+            "排序：格式" to listOf(Kind.PDF, Kind.COMIC),
+        )) {
+            click(sort)
+            assertEquals(sort, kinds, order())
+        }
+        assertEquals(dev.lethewind.omniread.library.ShelfSort.RECENT, state.shelfSort)
+        settle()
+        val texts = grid.descendants.filterIsInstance<TextView>().map { it.text.toString() }.toList()
+        assertTrue("$texts", "PDF · 25% · 第 1 / 4 页" in texts && "2 条批注 · 1 个书签" in texts)
+        capture("36-shelf-progress", 300)
+        click("论文包")
+        await("no packs") { desk.descendants.any { it is TextView && it.isShown && it.text.startsWith("导入 .omnipack") } }
+    }
+
+    @Test fun aLostFileIsExplainedAndNotesStayUntilRemoved() = withDesk {
+        val book = (0 until grid.count).map { grid.adapter.getItem(it) as Book }.first { it.kind == Kind.COMIC }
+        ReadingStore.shared(desk.context).changeBook(book.id) { it.copy(notes = listOf(Note(0, "保留"))) }
+        assertTrue(book.file.delete())
+        val index = (0 until grid.count).first { (grid.adapter.getItem(it) as Book).id == book.id }
+        grid.performItemClick(grid.getChildAt(index), index, index.toLong())
+        await("explanation") { desk.descendants.any { it is TextView && it.isShown && it.text == "「${book.title}」文件缺失" } }
+        capture("37-lost-file", 0)
+        assertEquals("保留", state.reading(book.id).notes.single().text)
+        click("暂时保留")
+        await("marked") { grid.descendants.any { it is TextView && it.text == "漫画 · 文件缺失" } }
+        assertEquals(2, grid.count)
     }
 }

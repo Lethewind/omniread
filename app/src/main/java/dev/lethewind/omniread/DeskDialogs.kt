@@ -9,6 +9,8 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
+import dev.lethewind.omniread.omnipack.PackRefused
+import dev.lethewind.omniread.library.format
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +62,18 @@ class DeskDialogs(
         })
     }
 
+    fun rescueNotes(save: () -> Unit, discard: () -> Unit, keep: () -> Unit) {
+        fun choose(action: () -> Unit) {
+            drawer.close()
+            action()
+        }
+        drawer.open("上次导出留下的原批注包", "一次导出中断或未能写回，应用内保留了目标文件原来的内容。", context.column().apply {
+            stack(context.option(R.drawable.ic_file, "另存原批注包", "选择位置保存，之后再次导出") { choose(save) })
+            stack(context.option(R.drawable.ic_folder, "保留并继续导出", "原批注包留在应用内，下次导出时再询问") { choose(keep) })
+            stack(context.option(R.drawable.ic_close, "丢弃并继续导出", "永久删除应用内的这份原批注包") { choose(discard) })
+        })
+    }
+
     fun bookmarks(progress: Progress, goTo: (Int) -> Unit) {
         val pages = progress.bookmarks.sorted()
         if (pages.isEmpty()) {
@@ -84,6 +98,9 @@ class DeskDialogs(
 
     fun settings() {
         val current = store.state.endpoint
+        // The switch acts at once, so leaving the drawer without saving has to put it back.
+        val packsBefore = store.omniPack
+        var saved = false
         var engine = current.engine
         val url = Field(context, "Base URL", "模型基址或桥接完整地址", current.url)
         val model = Field(context, "Model Name", "伴读模型名", current.model)
@@ -124,11 +141,19 @@ class DeskDialogs(
             stack(token)
             stack(forget, 8)
             stack(privacy, 18)
+            val packs = context.option(R.drawable.ic_contents, "OmniPack 论文包",
+                "关闭后不导入新包，已导入的按 PDF 打开；保存后重开书籍生效") { card ->
+                store.update { it.copy(omniPack = !it.omniPack) }
+                mark(card, store.omniPack)
+            }
+            mark(packs, store.omniPack)
+            stack(packs, 22)
         }
         choose(engine)
-        drawer.open("AI 服务配置", "", form) {
+        drawer.open("阅读与 AI 设置", "", form) {
             saving?.cancel()
             token.input.text.clear()
+            if (!saved && store.omniPack != packsBefore) store.update { it.copy(omniPack = packsBefore) }
         }
         drawer.footer(cancel(), context.action("保存", primary = true) {
             if (saving?.isActive == true) return@action
@@ -144,6 +169,7 @@ class DeskDialogs(
                 return@action
             }
             fun activate(endpoint: Endpoint, value: String) {
+                saved = true
                 store.update { it.copy(endpoint = endpoint) }
                 ai.configure(endpoint, value)
                 drawer.close()
@@ -185,10 +211,28 @@ class DeskDialogs(
     fun manage(books: List<Book>) {
         drawer.open("管理图书", "选择要从书架删除的本地图书。", context.column().apply {
             for (book in books) {
-                val type = if (book.kind == Kind.PDF) "PDF" else "漫画"
-                stack(context.option(R.drawable.ic_trash, book.title, "$type · ${book.pageCount} 页") { remove(book) })
+                val state = book.damage?.title ?: "${book.pageCount} 页"
+                stack(context.option(R.drawable.ic_trash, book.title, "${book.format} · $state") { remove(book) })
             }
         })
+    }
+
+    /** Nothing is removed until the reader says so. */
+    fun damaged(book: Book, again: () -> Unit) {
+        val damage = book.damage ?: return
+        val notes = store.state.reading(book.id).notes.size
+        val kept = if (notes == 0) "阅读记录仍保留" else "阅读记录和 $notes 条批注仍保留"
+        val next = if (book.sample) "内置示例会在下次启动时自动恢复。" else "其他图书不受影响。"
+        drawer.open("「${book.title}」${damage.title}", "应用内的副本无法打开，$kept。$next", context.column().apply {
+            if (!book.sample) {
+                stack(context.option(R.drawable.ic_file, "重新导入", "选择同一份原文件，恢复后沿用现有记录") {
+                    drawer.close()
+                    again()
+                })
+                stack(context.option(R.drawable.ic_trash, "从书架移除", "将同时删除本书的阅读记录和批注，需再次确认") { remove(book) })
+            }
+        })
+        drawer.footer(context.action("暂时保留", tap = drawer::close))
     }
 
     fun remove(book: Book) {
@@ -307,11 +351,16 @@ class DeskDialogs(
                         up.isEnabled = false
                         job = scope.launch {
                             try {
-                                val book = library.download(source, item, credentials[source])
+                                val notices = mutableListOf<String>()
+                                val book = library.download(source, item, credentials[source], notices::add)
+                                notices.forEach(::message)
                                 drawer.close()
                                 imported(book)
                             } catch (cancel: CancellationException) {
                                 throw cancel
+                            } catch (refused: PackRefused) {
+                                drawer.describe(refused.message.orEmpty())
+                                ready(true)
                             } catch (_: Exception) {
                                 drawer.describe("下载失败，点选文件重试")
                                 ready(true)

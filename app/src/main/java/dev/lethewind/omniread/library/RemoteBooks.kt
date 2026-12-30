@@ -52,12 +52,14 @@ internal object RemoteBooks {
         }
     }
 
-    fun download(source: Source, entry: Entry, auth: String?, store: BookStore): Book {
+    fun download(
+        source: Source, entry: Entry, auth: String?, store: BookStore, notice: (String) -> Unit = {},
+    ): Book {
         require(!entry.directory) { "请选择一本书" }
         return request(source, entry.url, auth, false) { url, body ->
             val title = entry.title.ifBlank { url.pathSegments.last() }.bookTitle()
-            store.importBooks {
-                add(title) { output ->
+            store.importBooks(notice) {
+                add(title, pack = url.pathSegments.last().isPackName()) { output ->
                     body.byteStream().copyChecked(output, MAX_BOOK_BYTES, body.contentLength())
                 }
             }.single()

@@ -29,6 +29,7 @@ import dev.lethewind.omniread.Panels
 import dev.lethewind.omniread.Pin
 import dev.lethewind.omniread.Progress
 import dev.lethewind.omniread.ReaderSession
+import dev.lethewind.omniread.Region
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -39,7 +40,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -67,12 +70,15 @@ class ComicReaderTest {
     private val resume = CountDownLatch(1)
     private val released = CountDownLatch(1)
     private val closed = AtomicInteger()
+    private var repair = false
     private val session = object : ReaderSession {
         override val book = Book("comic", "漫画", Kind.COMIC, File("book"))
         override val directory = File(".")
         override val panels: Panels get() = error("unexpected panel")
         override val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         override var progress = Progress()
+        override val spatialCore get() = repair
+        override fun setSpatialCore(on: Boolean) { repair = on }
         override val ai = object : Inference {
             override val engine get() = engineMode
             override suspend fun ask(prompt: String, image: Bitmap?): String {
@@ -101,6 +107,7 @@ class ComicReaderTest {
         override fun export(name: String, markdown: String) = error("unexpected export")
     }
 
+    private var override: Bitmap? = null
     private val pages = object : ComicPages {
         override val count: Int get() {
             assertFalse(main.isCurrentThread)
@@ -109,7 +116,7 @@ class ComicReaderTest {
 
         override fun size(page: Int): Size {
             assertFalse(main.isCurrentThread)
-            return if (page == 3) Size(1400, 1000) else Size(1000, 1400)
+            return override?.let { Size(it.width, it.height) } ?: if (page == 3) Size(1400, 1000) else Size(1000, 1400)
         }
 
         override fun decode(page: Int, maxEdge: Int): Bitmap {
@@ -117,6 +124,7 @@ class ComicReaderTest {
             started.countDown()
             if (blockDecode) assertTrue(resume.await(5, TimeUnit.SECONDS))
             assertEquals(0, closed.get())
+            override?.let { return checkNotNull(it.copy(Bitmap.Config.ARGB_8888, false)) }
             return if (page == 3) Bitmap.createBitmap(1400, 1000, Bitmap.Config.ARGB_8888) else comicPage()
         }
 
@@ -182,6 +190,72 @@ class ComicReaderTest {
         assertTrue(released.await(5, TimeUnit.SECONDS))
         assertEquals(1, closed.get())
         assertTrue(messages.toString(), messages.isEmpty())
+    }
+
+    @Test fun switchReachesPaintingAndTapDetection() {
+        HostSpatialCore.install()
+        try {
+            override = framedPage()
+            val region = Region(240 / 900f, 340 / 1200f, 660 / 900f, 760 / 1200f)
+            session.progress = Progress(captions = listOf(Caption(0, region, "", "晚安")))
+            fun pixels(frame: Frame) = frame.pages.first().image.let { image ->
+                IntArray(image.width * image.height).also { image.getPixels(it, 0, image.width, 0, 0, image.width, image.height) }
+            }
+            val plain = pixels(frameAfter { layout() })
+            click("版式")
+            val repaired = pixels(frameAfter { click("精修 关") })
+            assertTrue(session.spatialCore)
+            assertFalse(plain.contentEquals(repaired))
+            assertArrayEquals(plain, pixels(frameAfter { click("精修 开") }))
+
+            session.progress = session.progress.copy(captions = emptyList())
+        } finally {
+            HostSpatialCore.restore()
+        }
+    }
+
+    @Test fun refinementFollowsTheFirstFrameAndTheNextPagesArePaintedAhead() {
+        HostSpatialCore.install()
+        try {
+            override = framedPage()
+            repair = true
+            val region = Region(240 / 900f, 340 / 1200f, 660 / 900f, 760 / 1200f)
+            session.progress = Progress(captions = List(3) { Caption(it, region, "", "晚安") })
+            assertTrue("the first frame does not wait", frameAfter { layout() }.rough)
+            // Warming starts after a pause, which only passes when the clock advances.
+            fun elapse() = shadowOf(main).idleFor(20, TimeUnit.MILLISECONDS)
+            waitUntil { elapse(); surface.frame?.rough == false }
+            val warming = ComicReader::class.java.getDeclaredField("warming").apply { isAccessible = true }
+            waitUntil { elapse(); (warming.get(reader) as kotlinx.coroutines.Job).isCompleted }
+            val next = frameAfter { click("下一页") }
+            assertEquals(setOf(1, 2), next.pages.map { it.slot.page }.toSet())
+            assertFalse("painted ahead", next.rough)
+        } finally {
+            HostSpatialCore.restore()
+        }
+    }
+
+    @Test fun switchedOnEditTapSelectsTheKernelBox() {
+        HostSpatialCore.install()
+        try {
+            override = framedPage()
+            repair = true
+            val tap = Point(.5f, .46f)
+            val probe = ComicImages(pages, false) { error("not a sample") }
+            val (kotlin, native) = runBlocking(Dispatchers.IO) { probe.detect(0, tap, false) to probe.detect(0, tap, true) }
+            assertNotEquals(kotlin, native)
+            val frame = frameAfter { layout() }
+            click("译气泡")
+            val shown = frame.pages.first()
+            touch(surface.frame!!.pages.first().slot.project(tap.x, tap.y))
+            waitUntil { surface.selection != null }
+            assertEquals(0, shown.slot.page)
+            assertEquals(native, surface.selection!!.box)
+            waitUntil { messages.isNotEmpty() }
+            messages.clear()
+        } finally {
+            HostSpatialCore.restore()
+        }
     }
 
     @Test fun realViewHandlesTapsKeysDirectionModeChangesAndStripDrag() {

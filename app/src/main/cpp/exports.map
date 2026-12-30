@@ -1,0 +1,4 @@
+{
+  global: Java_dev_lethewind_omniread_comic_SpatialCore_*;
+  local: *;
+};

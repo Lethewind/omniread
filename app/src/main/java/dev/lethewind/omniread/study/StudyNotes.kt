@@ -4,6 +4,7 @@ import dev.lethewind.omniread.Note
 import dev.lethewind.omniread.Pin
 import dev.lethewind.omniread.Progress
 import dev.lethewind.omniread.Region
+import dev.lethewind.omniread.omnipack.Heading
 import java.util.Base64
 import kotlin.math.roundToInt
 
@@ -50,6 +51,11 @@ internal class StudyNotes(progress: Progress, pageCount: Int) {
         notes = notes + Note(pin.page, text.trim(), pin)
     }
 
+    /** Notes are only ever appended, so the positions in [changed] stay valid while pictures are saved. */
+    fun merge(changed: Map<Int, Note>, added: List<Note>) {
+        notes = notes.mapIndexed { index, note -> changed[index] ?: note } + added
+    }
+
     fun sourceFor(source: SourcePage): Pin? {
         fun matches(pin: Pin) = pin.page == source.page && pin.region == source.region
         return source.pin ?: pins.find(::matches) ?: notes.asReversed().firstNotNullOfOrNull {
@@ -72,14 +78,55 @@ private fun plainTitle(title: String) =
 
 private fun StringBuilder.quote(text: String) = text.lineSequence().forEach { appendLine("> $it".trimEnd()) }
 
-/** Self-contained: every excerpt carries its original picture. */
-internal suspend fun markdown(title: String, notes: List<Note>, image: suspend (Pin) -> ByteArray): String {
+/** [excerpt] is the text of the page under the note, [order] its position in reading order. */
+internal data class NoteEntry(val note: Note, val excerpt: String = "", val order: Int = 0)
+
+private fun flat(text: String) = text.filterNot { it.isWhitespace() }
+
+/** [text] is what the page says there. A whole page is quoted only if the note itself is that text. */
+internal fun noteEntry(note: Note, text: String, order: Int): NoteEntry {
+    val whole = note.pin == null || note.pin.region == wholePage
+    val excerpt = if (flat(text) == flat(note.text)) text else if (whole) "" else text.take(4_000)
+    return NoteEntry(note, excerpt, order)
+}
+
+/**
+ * By chapter, page and place on the page. Without an outline, by page alone. With [image] every
+ * excerpt carries its original picture and the file is self-contained; without it, text only.
+ */
+internal suspend fun markdown(
+    title: String, entries: List<NoteEntry>, chapters: List<Heading> = emptyList(), sha256: String = "",
+    image: (suspend (Pin) -> ByteArray)? = null,
+): String {
     val source = plainTitle(title)
+    val headings = chapters.filterNot { it.title }.sortedWith(compareBy({ it.page }, { it.order }))
+    val sorted = entries.sortedWith(compareBy({ it.note.page }, { it.order },
+        { it.note.pin?.region?.top ?: 0f }, { it.note.pin?.region?.left ?: 0f }))
+    val level = if (headings.isEmpty()) "##" else "###"
     return buildString {
         appendLine("# $source · 研读笔记")
-        notes.forEachIndexed { index, note ->
+        appendLine()
+        appendLine("- 来源：《$source》")
+        if (sha256.isNotEmpty()) appendLine("- 文档 SHA-256：`$sha256`")
+        appendLine("- 批注：${entries.size} 条")
+        var chapter = -2
+        var page = -1
+        sorted.forEachIndexed { index, entry ->
+            val note = entry.note
+            val at = headings.indexOfLast { it.page < note.page || it.page == note.page && it.order <= entry.order }
+            if (headings.isNotEmpty() && at != chapter) {
+                appendLine()
+                appendLine("## ${if (at < 0) "章节之前" else plainTitle(headings[at].text)}")
+                chapter = at
+                page = -1
+            }
+            if (note.page != page) {
+                appendLine()
+                appendLine("$level 第 ${note.page + 1} 页 ${citation(note.page)}")
+                page = note.page
+            }
             appendLine()
-            appendLine("## ${index + 1}. 第 ${note.page + 1} 页")
+            appendLine("$level# 批注 ${index + 1}")
             appendLine()
             append("来源：《$source》 · 第 ${note.page + 1} 页")
             val pin = note.pin
@@ -89,9 +136,26 @@ internal suspend fun markdown(title: String, notes: List<Note>, image: suspend (
                 append("（原页左上至右下：${area.left}, ${area.top} → ${area.right}, ${area.bottom}）")
             }
             appendLine()
-            appendLine()
-            quote(note.text)
-            if (pin != null) {
+            val wordless = note.text.isBlank() || note.text == IMAGE_EXCERPT
+            val quoted = entry.excerpt.isNotBlank() && flat(entry.excerpt) == flat(note.text)
+            if (entry.excerpt.isNotBlank()) {
+                appendLine()
+                appendLine("**引文**")
+                appendLine()
+                quote(entry.excerpt.trim())
+            }
+            if (!quoted && !(wordless && entry.excerpt.isNotBlank())) {
+                appendLine()
+                appendLine(if (wordless) "**摘录**" else "**批注**")
+                appendLine()
+                quote(when {
+                    !wordless -> note.text
+                    pin == null -> "（无文字）"
+                    image == null -> "$IMAGE_EXCERPT，图片见原页或完整导出"
+                    else -> IMAGE_EXCERPT
+                })
+            }
+            if (pin != null && image != null) {
                 val bytes = image(pin)
                 val type = when (bytes.firstOrNull()?.toInt()?.and(255)) {
                     0xff -> "jpeg"
@@ -103,25 +167,6 @@ internal suspend fun markdown(title: String, notes: List<Note>, image: suspend (
                 append(Base64.getEncoder().encodeToString(bytes))
                 appendLine(")")
             }
-        }
-    }
-}
-
-/** Text only, grouped by page, for pasting into a knowledge base. */
-internal fun lightMarkdown(title: String, notes: List<Note>): String = buildString {
-    val source = plainTitle(title)
-    appendLine("# $source · 研读笔记")
-    appendLine()
-    appendLine("来源：《$source》 · ${notes.size} 条")
-    for ((page, entries) in notes.groupBy { it.page }.toSortedMap()) {
-        appendLine()
-        appendLine("## 第 ${page + 1} 页 ${citation(page)}")
-        for (note in entries) {
-            val origin = note.pin?.let { SourcePage(it) } ?: SourcePage(page)
-            appendLine()
-            appendLine("- 位置：${origin.label}")
-            appendLine()
-            quote(if (note.text == IMAGE_EXCERPT) "$IMAGE_EXCERPT，图片见原页或完整导出" else note.text)
         }
     }
 }

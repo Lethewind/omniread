@@ -7,7 +7,7 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
-import android.util.LruCache
+import android.os.SystemClock
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -81,14 +81,19 @@ internal class StudyPageView(
         textSize = unit * 14
     }
     private val corner = Path()
-    private val tiles = object : LruCache<Raster, Bitmap>(48 * 1024 * 1024) {
-        override fun sizeOf(key: Raster, value: Bitmap) = value.allocationByteCount
-    }
+    private val bitmaps = document.bitmaps
     private var preview: Bitmap? = null
     private var pageSize: PageSize? = null
     private var view: Viewport? = null
     private var pageJob: Job? = null
     private var tileJob: Job? = null
+    private var aheadJob: Job? = null
+    private var spotJob: Job? = null
+    private var spotStart = 0L
+    /** What the last jump pointed at, in page coordinates. Never part of the selection. */
+    var spots = emptyList<Region>()
+        private set
+    private var forward = true
     private var visible = emptyList<Raster>()
     var paper = Paper.WHITE
         private set
@@ -154,29 +159,113 @@ internal class StudyPageView(
     fun show(source: SourcePage) {
         pageJob?.cancel()
         tileJob?.cancel()
-        tiles.evictAll()
+        aheadJob?.cancel()
+        clearSpots()
         visible = emptyList()
         preview = null
         view = null
         pageSize = null
         failure = false
         selecting = false
+        if (source.page != page) forward = source.page > page
         page = source.page
         region = source.region.takeUnless { it == wholePage }
         contentDescription = "第 ${page + 1} 页"
         invalidate()
         changed()
+        // A prerendered page replaces the previous one within the same frame.
+        val ready = bitmaps.preview(source.page)
+        val known = document.knownSize(source.page)
+        if (ready != null && known != null) {
+            preview = ready
+            pageSize = known
+            fit()
+            return
+        }
         pageJob = scope.launch {
             try {
                 pageSize = document.size(source.page)
                 fit()
-                preview = document.image(SourcePage(source.page), 1120)
+                preview = document.preview(source.page)
                 invalidate()
+                prerender()
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
                 failure = true
                 invalidate()
+            }
+        }
+    }
+
+    /** Marks what [find] returns for a moment, once the page is on screen. Any later move wins. */
+    fun spotlight(find: suspend () -> List<Region>) {
+        clearSpots()
+        spotJob = scope.launch {
+            val found = try {
+                find()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // The jump itself succeeded. Only the marker is missing.
+                emptyList()
+            }
+            pageJob?.join()
+            if (found.isEmpty() || preview == null || selecting) return@launch
+            spots = found
+            spotStart = SystemClock.uptimeMillis()
+            while (SystemClock.uptimeMillis() - spotStart < Spotlight.DURATION) {
+                invalidate()
+                delay(16)
+            }
+            spots = emptyList()
+            invalidate()
+        }
+    }
+
+    private fun clearSpots() {
+        spotJob?.cancel()
+        spotJob = null
+        if (spots.isEmpty()) return
+        spots = emptyList()
+        invalidate()
+    }
+
+    private fun fitTiles(index: Int): List<Raster> {
+        val size = document.knownSize(index)
+        return if (size == null || width <= 0 || height <= 0) emptyList() else Viewport(size, width, height).visibleTiles()
+    }
+
+    private fun bytes(rasters: List<Raster>) = rasters.sumOf { it.width.toLong() * it.height * 4 }
+
+    /** Renders the neighbours once everything on screen is sharp, the likelier one first. */
+    private fun prerender() {
+        aheadJob?.cancel()
+        // Reading the visible tiles also makes them the last ones to be evicted.
+        if (preview == null || visible.isEmpty() || visible.count { bitmaps.tile(page, it) != null } < visible.size) return
+        val current = page
+        val step = if (forward) 1 else -1
+        val neighbours = listOf(current + step, current - step).filter { it in 0 until document.pageCount }
+        val scales = setOfNotNull(visible.first().scale, fitTiles(current).firstOrNull()?.scale)
+        bitmaps.retainTiles { index, tile ->
+            if (index == current) tile.scale in scales
+            else index in neighbours && tile.scale == fitTiles(index).firstOrNull()?.scale
+        }
+        val allowance = (bitmaps.tileBytes - bytes(visible)) / 2
+        aheadJob = scope.launch {
+            delay(120)
+            try {
+                for (index in neighbours) {
+                    document.preview(index)
+                    val wanted = fitTiles(index)
+                    if (bytes(wanted) <= allowance) for (tile in wanted) document.tile(index, tile)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // The page reports its own failure if the reader goes there.
+            } catch (_: OutOfMemoryError) {
+                // Prerendering is optional.
             }
         }
     }
@@ -189,6 +278,7 @@ internal class StudyPageView(
     }
 
     fun toggleSelection() {
+        clearSpots()
         selecting = region == null && !selecting
         region = null
         changed()
@@ -221,15 +311,17 @@ internal class StudyPageView(
         if (visible == wanted) return
         visible = wanted
         tileJob?.cancel()
+        aheadJob?.cancel()
+        val current = page
         tileJob = scope.launch {
             delay(40)
             try {
                 for (tile in wanted) {
-                    if (tiles.get(tile) != null) continue
-                    val bitmap = document.tile(page, tile)
-                    tiles.put(tile, bitmap)
+                    if (bitmaps.tile(current, tile) != null) continue
+                    document.tile(current, tile)
                     invalidate()
                 }
+                prerender()
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
@@ -240,7 +332,7 @@ internal class StudyPageView(
 
     override fun onDraw(canvas: Canvas) {
         val current = view
-        if (current == null || (preview == null && tiles.size() == 0)) {
+        if (current == null || (preview == null && visible.none { bitmaps.tile(page, it) != null })) {
             val status = if (failure) "此页读取失败" else "正在读取页面…"
             canvas.drawText(status, width / 2f, height / 2f, hint)
             return
@@ -252,7 +344,7 @@ internal class StudyPageView(
         canvas.clipRect(sheet)
         preview?.let { canvas.drawBitmap(it, null, pageBox.rect(), paint) }
         for (tile in visible) {
-            val bitmap = tiles.get(tile) ?: continue
+            val bitmap = bitmaps.tile(page, tile) ?: continue
             canvas.drawBitmap(bitmap, null, current.box(tile).rect(), paint)
         }
         region?.let {
@@ -263,6 +355,7 @@ internal class StudyPageView(
             canvas.restore()
             drawSelection(canvas, box)
         }
+        drawSpots(canvas, current)
         canvas.restore()
         if (paper == Paper.NIGHT) {
             border.color = 0x24FFFFFF
@@ -278,6 +371,25 @@ internal class StudyPageView(
             border.strokeWidth = unit * 2
             canvas.drawRect(sheet.left + unit, sheet.top + unit, sheet.right - unit, sheet.bottom - unit, border)
             badge(canvas, "拖动框选图表或段落", sheet.centerX(), sheet.top + unit * 30)
+        }
+    }
+
+    private fun drawSpots(canvas: Canvas, current: Viewport) {
+        if (spots.isEmpty()) return
+        val strength = Spotlight.strength(SystemClock.uptimeMillis() - spotStart)
+        if (strength <= 0f) return
+        fun faded(color: Int, alpha: Int) = (color and 0xFFFFFF) or ((alpha * strength).roundToInt() shl 24)
+        val radius = unit * 5
+        for (spot in spots) {
+            val box = current.box(spot).rect().apply { inset(-unit * 4, -unit * 4) }
+            pill.color = faded(Ink.accent, 0x30)
+            canvas.drawRoundRect(box, radius, radius, pill)
+            border.color = faded(0x0C0C0D10, 0xA0)
+            border.strokeWidth = unit * 4
+            canvas.drawRoundRect(box, radius, radius, border)
+            border.color = faded(Ink.accent, 0xFF)
+            border.strokeWidth = unit * 2
+            canvas.drawRoundRect(box, radius, radius, border)
         }
     }
 
@@ -320,6 +432,7 @@ internal class StudyPageView(
         if (selecting) {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    clearSpots()
                     startX = event.x
                     startY = event.y
                 }
